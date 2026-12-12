@@ -155,39 +155,16 @@ class RdmaEndPoint {
     // Get the number of QPs in this endpoint
     size_t getQPNumber() const;
 
-    // +++ Host-network QoS: endpoint 级 pause 状态，事实唯一真相。
-    //
-    // 语义（两档开关）：
-    //   == 0           → 未暂停。submitPostSend 走 fast path，不触碰 slice_list。
-    //   != 0 (任何值)  → 该值即被暂停的 Transport::Slice::MemoryType，表示
-    //                    "命中该介质 + opcode==READ" 的 slice 本轮不发，被
-    //                    reorder 到 slice_list 尾部等下轮再 partition。
-    //
-    // 字段取值即被限的 memory_type 枚举值（Transport::Slice::MemoryType）：
-    //   1 (MEMORY_DRAM) = 暂停 DRAM READ
-    //   2 (MEMORY_HBM)  = 暂停 HBM  READ
-    //
-    // 历史背景：早期版本曾尝试把 ratio（浮点 0..1）编码进低 16 位做"按比例
-    // 暂停"，但实测中间档位（0 < ratio < 1）由于 WorkerPool 调度节奏自适应
-    // 补偿，并不能真正按比例削减吞吐（详见设计文档 §9.5A）。因此回退到两
-    // 档开关：任何 ratio > 0 都当作 100% pause，不再有累加器、残差等复杂
-    // 逻辑。pauseTransfer 的 ratio 参数仍然保留在对外 API 上，便于以后用
-    // 其他机制（如 token bucket）接入连续限流，但内部统一视作 "是否启用"。
-    //
-    // 控制面无状态：RdmaTransport::pauseTransfer 写入被限的 memory_type；
-    // resumeTransfer 写 0。新建 endpoint 一律从 0 开始。
-    //
-    // 读热路径在 submitPostSend 内（已持 lock_ 写锁），写路径在
-    // pauseTransfer / resumeTransfer（低频），relaxed order 足够。
-    //
-    // TODO: 当前字段只能表达"同一时刻限一种介质"。若对同一 EP 先
-    //   pauseTransfer('cpu:*') 再 pauseTransfer('cuda:*')，后者 LWW 覆盖前者，
-    //   DRAM 规则意图丢失。如果业务上确实需要同时限多种介质，考虑把字段
-    //   改为位掩码；但当前真实场景多为"限 DRAM 让位 HBM offload"单一方向，
-    //   不急。
+    // pause_ 原子地打包介质类型和 Transport::PauseDirectionMask；0 表示未暂停。
+    // 未暂停时方向查询返回默认 PAUSE_READ，旧 setPause 重载也保持 READ-only。
+    // ratio 仍只表示开关，不改变现有比例语义。
 
     int getPause() const {
-        return pause_.load(std::memory_order_relaxed);
+        return pauseType(pause_.load(std::memory_order_relaxed));
+    }
+
+    uint8_t getPauseDirectionMask() const {
+        return pauseDirectionMask(pause_.load(std::memory_order_relaxed));
     }
 
     // 兼容新旧 API：mem_type == 0 或 ratio <= 0 → resume；其他 → 存 mem_type。
@@ -202,12 +179,10 @@ class RdmaEndPoint {
     //     T_down = last_cqe_after_pause_ns_ - pause_set_ns_ 的日志。
     // 开关关闭时所有相关字段仍然每次 setPause 读写一次，但不打印日志，
     // 开销可忽略（三次 relaxed atomic 操作）。
-    void setPause(int mem_type, double ratio) {
+    void setPause(int mem_type, double ratio, uint8_t direction_mask) {
         if (mem_type == 0 || ratio <= 0.0) {
-            // Resume path: emit T_down timing if the previous state was
-            // a pause and the diagnostic flag is on.
-            int prev = pause_.exchange(0, std::memory_order_relaxed);
-            if (prev != 0 && globalConfig().log_pause_timing) {
+            uint32_t prev_state = pause_.exchange(0, std::memory_order_relaxed);
+            if (prev_state != 0 && globalConfig().log_pause_timing) {
                 uint64_t set_ns =
                     pause_set_ns_.load(std::memory_order_relaxed);
                 uint64_t last_cqe =
@@ -215,22 +190,31 @@ class RdmaEndPoint {
                         std::memory_order_relaxed);
                 if (set_ns != 0 && last_cqe != 0 && last_cqe >= set_ns) {
                     LOG(INFO) << "[PAUSE-TIMING] ep=" << peer_nic_path_
-                              << " paused_type=" << prev
+                              << " paused_type=" << pauseType(prev_state)
                               << " set_ns=" << set_ns
                               << " drained_ns=" << last_cqe
                               << " T_down_us="
                               << (last_cqe - set_ns) / 1000.0;
                 }
             }
+            pause_set_ns_.store(0, std::memory_order_relaxed);
+            last_cqe_after_pause_ns_.store(0, std::memory_order_relaxed);
             return;
         }
-        // Pause path: record set_ns and reset last_cqe before publishing
-        // pause_ so the CQE polling path never observes a stale timestamp.
+        // Publish both fields together so submitPostSend never combines values
+        // from different pause calls.
         pause_set_ns_.store(
             static_cast<uint64_t>(getCurrentTimeInNano()),
             std::memory_order_relaxed);
         last_cqe_after_pause_ns_.store(0, std::memory_order_relaxed);
-        pause_.store(mem_type, std::memory_order_relaxed);
+        pause_.store(static_cast<uint32_t>(mem_type) |
+                         (static_cast<uint32_t>(direction_mask)
+                          << kPauseDirectionShift),
+                     std::memory_order_relaxed);
+    }
+
+    void setPause(int mem_type, double ratio) {
+        setPause(mem_type, ratio, Transport::PAUSE_READ);
     }
 
     // 旧的单参 setPause(int) 保留兼容：等价于 setPause(v, 1.0)。
@@ -244,6 +228,23 @@ class RdmaEndPoint {
     }
 
    private:
+    static constexpr uint32_t kPauseDirectionShift = 16;
+    static constexpr uint32_t kPauseMemoryTypeMask =
+        (1U << kPauseDirectionShift) - 1;
+
+    static int pauseType(uint32_t state) {
+        return static_cast<int>(state & kPauseMemoryTypeMask);
+    }
+
+    static uint8_t pauseDirectionMask(uint32_t state) {
+        return state == 0 ? Transport::PAUSE_READ
+                          : static_cast<uint8_t>(state >> kPauseDirectionShift);
+    }
+
+    static size_t prepareSlicesForPause(
+        std::vector<Transport::Slice *> &slice_list, int paused_type,
+        uint8_t direction_mask);
+
     enum class SetupConnectionFailureStage {
         kNone,
         kPeerValidation,
@@ -317,9 +318,8 @@ class RdmaEndPoint {
     std::atomic<uint64_t> inactive_time_;
     int finish_destroy_retries_ = 0;
 
-    // +++ Host-network QoS: endpoint 级 pause 状态（见上面 setPause 注释）。
-    // 存被限的 Transport::Slice::MemoryType 枚举值；0 表示未暂停。
-    std::atomic<int> pause_{0};
+    // 低 16 位为 MemoryType，高 16 位为方向掩码；0 表示未暂停。
+    std::atomic<uint32_t> pause_{0};
 
     // T_down 诊断（仅在 globalConfig().log_pause_timing 启用时有意义）：
     // pause_set_ns_ 是最近一次 setPause(非 0) 的墙时间戳；

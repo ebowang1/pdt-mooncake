@@ -1022,8 +1022,7 @@ int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
 //
 // 设计要点：
 //   - 不维护任何中间规则表（无 active_throttles_、无 mutex）
-//   - pauseTransfer / resumeTransfer 共用 applyPause，差别只在
-//     (paused_type, ratio) 两个入参
+//   - pauseTransfer / resumeTransfer 共用 applyPause，并下发介质和方向掩码
 //   - 对每个 (local_nic × peer_nic_path) 组合查当前已存在的 endpoint
 //     （peekEndpoint 只查不创建），对命中的 ep 原子写 pause_
 //   - 新建 endpoint 一律从 0 开始，不继承历史
@@ -1035,16 +1034,30 @@ int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
 //   以及给未来的连续限流机制（如 token bucket）留口子。详见
 //   rdma_endpoint.h 中 pause_ 字段注释和设计文档 §9.5A。
 //     ratio == 0.0 → resume
-//     ratio  > 0.0 → 100% 暂停（命中介质的 READ slice 一个都不发）
+//     ratio  > 0.0 → 100% 暂停命中介质和方向的 slice
 // ============================================================
 
 int RdmaTransport::pauseTransfer(const std::string &local_dev,
                                    SegmentID remote_segment,
                                    const std::string &remote_dev,
                                    double ratio) {
+    return pauseTransfer(local_dev, remote_segment, remote_dev, ratio,
+                         Transport::PAUSE_READ);
+}
+
+int RdmaTransport::pauseTransfer(const std::string &local_dev,
+                                   SegmentID remote_segment,
+                                   const std::string &remote_dev, double ratio,
+                                   uint8_t direction_mask) {
     if (!(ratio >= 0.0 && ratio <= 1.0)) {
         LOG(WARNING) << "pauseTransfer: invalid ratio " << ratio
                      << ", must be in [0.0, 1.0]";
+        return -EINVAL;
+    }
+    if (direction_mask == 0 ||
+        (direction_mask & ~Transport::PAUSE_ALL) != 0) {
+        LOG(WARNING) << "pauseTransfer: invalid direction mask "
+                     << static_cast<unsigned>(direction_mask);
         return -EINVAL;
     }
     // ratio == 0.0 等价于 resume（"不限 = 全放"）；复用 resumeTransfer 的
@@ -1065,7 +1078,7 @@ int RdmaTransport::pauseTransfer(const std::string &local_dev,
     }
     return applyPause(local_dev, remote_segment, remote_dev,
                       /*paused_type=*/paused_type,
-                      /*ratio=*/ratio);
+                      /*ratio=*/ratio, direction_mask);
 }
 
 int RdmaTransport::resumeTransfer(const std::string &local_dev,
@@ -1073,7 +1086,7 @@ int RdmaTransport::resumeTransfer(const std::string &local_dev,
                                     const std::string &remote_dev) {
     return applyPause(local_dev, remote_segment, remote_dev,
                       /*paused_type=*/Slice::MEMORY_UNKNOWN,
-                      /*ratio=*/0.0);
+                      /*ratio=*/0.0, Transport::PAUSE_READ);
 }
 
 int RdmaTransport::resumeAllForSegment(SegmentID /*remote_segment*/) {
@@ -1087,8 +1100,8 @@ int RdmaTransport::resumeAllForSegment(SegmentID /*remote_segment*/) {
 int RdmaTransport::applyPause(const std::string &local_dev,
                                 SegmentID remote_segment,
                                 const std::string &remote_dev,
-                                int paused,
-                                double ratio) {
+                                int paused, double ratio,
+                                uint8_t direction_mask) {
     // --- [APPLY-PAUSE-TIMING] 诊断时间戳 ---
     // 入口时间戳：用来和 Python 侧的 t_api_enter_pause_ns 对比，就能知道
     // "Python → pybind → nixl → mooncake plugin → applyPause 入口" 这一段
@@ -1101,8 +1114,7 @@ int RdmaTransport::applyPause(const std::string &local_dev,
     uint64_t t_after_setpause_ns = 0;  // setPause 循环结束
     // paused 使用 Slice::MemoryType 编码：
     //   0 (MEMORY_UNKNOWN) = resume（忽略 ratio，EP 的 pause 字段整体清零）
-    //   >0 (MEMORY_DRAM / MEMORY_HBM / 未来扩展) = pause 指定介质，ratio 决定
-    //      本轮 submitPostSend 延后多大比例的命中 slice（见 RdmaEndPoint::setPause）
+    //   >0 (MEMORY_DRAM / MEMORY_HBM / 未来扩展) = 按 direction_mask 暂停指定介质
     //
     // 为什么 pause 可以对 "topology 里没写 cpu:X/cuda:X" 的 location 也工作：
     //   真正过滤 slice 的 predicate 在 submitPostSend 里（memory_type ==
@@ -1237,9 +1249,8 @@ int RdmaTransport::applyPause(const std::string &local_dev,
         for (const auto &peer_path : peer_nic_paths) {
             auto ep = ctx->peekEndpoint(peer_path);
             if (!ep) continue;  // EP 尚未建立 → 跳过（新建时默认为 0）
-            // paused==0 时 setPause 内部会把 encoded 整体清 0（ratio 被忽略）；
-            // paused>0 时 ratio ∈ (0, 1] 决定本轮延后比例。
-            ep->setPause(paused, ratio);
+            // resume 整体清零；pause 原子的同时更新介质和方向掩码。
+            ep->setPause(paused, ratio, direction_mask);
             ++touched;
         }
     }
@@ -1261,6 +1272,8 @@ int RdmaTransport::applyPause(const std::string &local_dev,
                      << " segment=" << remote_segment
                      << " remote_dev=" << remote_dev
                      << " paused_type=" << paused << "(" << media_str << ")"
+                     << " direction_mask="
+                     << static_cast<unsigned>(direction_mask)
                      << " ratio=" << ratio
                      << "; pause is best-effort and requires replay after"
                         " endpoints are established";
@@ -1276,6 +1289,8 @@ int RdmaTransport::applyPause(const std::string &local_dev,
                   << " segment=" << remote_segment
                   << " remote_dev=" << remote_dev
                   << " paused_type=" << paused << "(" << media_str << ")"
+                  << " direction_mask="
+                  << static_cast<unsigned>(direction_mask)
                   << " ratio=" << ratio
                   << " touched_endpoints=" << touched;
     }

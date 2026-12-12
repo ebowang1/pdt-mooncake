@@ -56,6 +56,13 @@ class RdmaEndPointTestPeer {
                               std::vector<uint32_t> peer_qp_nums) {
         endpoint.peer_qp_num_list_ = std::move(peer_qp_nums);
     }
+
+    static size_t prepareSlicesForPause(
+        std::vector<Transport::Slice *> &slices, int paused_type,
+        uint8_t direction_mask) {
+        return RdmaEndPoint::prepareSlicesForPause(slices, paused_type,
+                                                   direction_mask);
+    }
 };
 
 }  // namespace mooncake
@@ -143,6 +150,86 @@ TEST_F(RdmaEndPointStateTest, StaleReadyAckWithDifferentPeerQpDoesNotReset) {
     EXPECT_TRUE(endpoint_->connected());
     EXPECT_FALSE(endpoint_->readyToSend());
     EXPECT_TRUE(endpoint_->readyAckTimedOut());
+}
+
+TEST_F(RdmaEndPointStateTest, PauseDirectionDefaultsToReadAndResumeResets) {
+    EXPECT_EQ(0, endpoint_->getPause());
+    EXPECT_EQ(Transport::PAUSE_READ, endpoint_->getPauseDirectionMask());
+
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 0.5);
+    EXPECT_EQ(Transport::Slice::MEMORY_DRAM, endpoint_->getPause());
+    EXPECT_EQ(Transport::PAUSE_READ, endpoint_->getPauseDirectionMask());
+
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_ALL);
+    EXPECT_EQ(Transport::PAUSE_ALL, endpoint_->getPauseDirectionMask());
+
+    endpoint_->setPause(0, 0.0, Transport::PAUSE_ALL);
+    EXPECT_EQ(0, endpoint_->getPause());
+    EXPECT_EQ(Transport::PAUSE_READ, endpoint_->getPauseDirectionMask());
+}
+
+TEST(RdmaPauseSliceTest, ReadPauseKeepsPartitionFastPath) {
+    Transport::Slice read_dram, read_hbm, write_dram, write_hbm;
+    read_dram.opcode = Transport::TransferRequest::READ;
+    read_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    read_hbm.opcode = Transport::TransferRequest::READ;
+    read_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    write_dram.opcode = Transport::TransferRequest::WRITE;
+    write_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    write_hbm.opcode = Transport::TransferRequest::WRITE;
+    write_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    std::vector<Transport::Slice *> slices = {&read_dram, &read_hbm,
+                                               &write_dram, &write_hbm};
+
+    size_t usable = RdmaEndPointTestPeer::prepareSlicesForPause(
+        slices, Transport::Slice::MEMORY_DRAM, Transport::PAUSE_READ);
+
+    EXPECT_EQ(3U, usable);
+    EXPECT_EQ(4U, slices.size());
+    for (size_t i = 0; i < usable; ++i) EXPECT_NE(&read_dram, slices[i]);
+}
+
+TEST(RdmaPauseSliceTest, WritePauseSubmitsOnlyOrderedPrefix) {
+    Transport::Slice read_hbm, write_hbm, write_dram, read_dram;
+    read_hbm.opcode = Transport::TransferRequest::READ;
+    read_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    write_hbm.opcode = Transport::TransferRequest::WRITE;
+    write_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    write_dram.opcode = Transport::TransferRequest::WRITE;
+    write_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    read_dram.opcode = Transport::TransferRequest::READ;
+    read_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    std::vector<Transport::Slice *> slices = {&read_hbm, &write_hbm,
+                                               &write_dram, &read_dram};
+    const auto original = slices;
+
+    size_t usable = RdmaEndPointTestPeer::prepareSlicesForPause(
+        slices, Transport::Slice::MEMORY_DRAM, Transport::PAUSE_WRITE);
+
+    EXPECT_EQ(2U, usable);
+    EXPECT_EQ(original, slices);
+}
+
+TEST(RdmaPauseSliceTest, AllPauseDoesNotReorderSlices) {
+    Transport::Slice read_hbm, write_dram, read_dram, write_hbm;
+    read_hbm.opcode = Transport::TransferRequest::READ;
+    read_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    write_dram.opcode = Transport::TransferRequest::WRITE;
+    write_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    read_dram.opcode = Transport::TransferRequest::READ;
+    read_dram.memory_type = Transport::Slice::MEMORY_DRAM;
+    write_hbm.opcode = Transport::TransferRequest::WRITE;
+    write_hbm.memory_type = Transport::Slice::MEMORY_HBM;
+    std::vector<Transport::Slice *> slices = {&read_hbm, &write_dram,
+                                               &read_dram, &write_hbm};
+    const auto original = slices;
+
+    size_t usable = RdmaEndPointTestPeer::prepareSlicesForPause(
+        slices, Transport::Slice::MEMORY_DRAM, Transport::PAUSE_ALL);
+
+    EXPECT_EQ(1U, usable);
+    EXPECT_EQ(original, slices);
 }
 
 }  // namespace

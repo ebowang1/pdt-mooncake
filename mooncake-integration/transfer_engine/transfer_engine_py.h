@@ -168,6 +168,14 @@ class TransferEnginePy {
     // No-op on non-EFA builds or when the EFA transport is not installed.
     int warmupEfaSegment(const std::string &segment_name);
 
+    int pauseTransfer(const std::string &local_dev,
+                      const std::string &remote_agent,
+                      const std::string &remote_dev, double ratio,
+                      const std::string &direction = "read");
+    int resumeTransfer(const std::string &local_dev,
+                       const std::string &remote_agent,
+                       const std::string &remote_dev);
+
     int writeBytesToBuffer(uintptr_t dest_address, char *src_ptr,
                            size_t length) {
         memcpy((void *)dest_address, (void *)src_ptr, length);

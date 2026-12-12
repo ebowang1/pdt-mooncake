@@ -327,12 +327,21 @@ int TransferEngine::pauseTransfer(const std::string& local_dev,
                                    SegmentID remote_segment,
                                    const std::string& remote_dev,
                                    double ratio) {
+    return pauseTransfer(local_dev, remote_segment, remote_dev, ratio,
+                         Transport::PAUSE_READ);
+}
+
+int TransferEngine::pauseTransfer(const std::string& local_dev,
+                                   SegmentID remote_segment,
+                                   const std::string& remote_dev, double ratio,
+                                   uint8_t direction_mask) {
     auto* rdma = getRdmaTransportFor(this);
     if (!rdma) {
         LOG(WARNING) << "pauseTransfer: RDMA transport not available";
         return -EINVAL;
     }
-    return rdma->pauseTransfer(local_dev, remote_segment, remote_dev, ratio);
+    return rdma->pauseTransfer(local_dev, remote_segment, remote_dev, ratio,
+                               direction_mask);
 }
 
 int TransferEngine::resumeTransfer(const std::string& local_dev,
@@ -913,6 +922,14 @@ int TransferEngine::pauseTransfer(const std::string& local_dev,
                                    SegmentID remote_segment,
                                    const std::string& remote_dev,
                                    double ratio) {
+    return pauseTransfer(local_dev, remote_segment, remote_dev, ratio,
+                         Transport::PAUSE_READ);
+}
+
+int TransferEngine::pauseTransfer(const std::string& local_dev,
+                                   SegmentID remote_segment,
+                                   const std::string& remote_dev, double ratio,
+                                   uint8_t direction_mask) {
     if (use_tent_) {
         LOG(WARNING) << "pauseTransfer: not supported in TENT mode";
         return -EINVAL;
@@ -923,7 +940,8 @@ int TransferEngine::pauseTransfer(const std::string& local_dev,
         LOG(WARNING) << "pauseTransfer: RDMA transport not available";
         return -EINVAL;
     }
-    return rdma->pauseTransfer(local_dev, remote_segment, remote_dev, ratio);
+    return rdma->pauseTransfer(local_dev, remote_segment, remote_dev, ratio,
+                               direction_mask);
 }
 
 int TransferEngine::resumeTransfer(const std::string& local_dev,

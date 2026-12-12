@@ -768,7 +768,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                   << " bytes";
         auto result = client_->RegisterLocalMemory(
             client_buffer_allocator_->getBase(), local_buffer_size,
-            kWildcardLocation, false, true);
+            "cpu:0", false, true);
         if (!result.has_value()) {
             LOG(ERROR) << "Failed to register local memory: "
                        << toString(result.error());
@@ -3189,13 +3189,13 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 }
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
-    void *buffer, size_t size) {
+    void *buffer, size_t size, const std::string &location) {
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto result = client_->RegisterLocalMemory(buffer, size, kWildcardLocation,
-                                               false, true);
+    auto result = client_->RegisterLocalMemory(buffer, size, location, false,
+                                               true);
     if (!result) {
         return result;
     }
@@ -3207,7 +3207,13 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
 }
 
 int RealClient::register_buffer(void *buffer, size_t size) {
-    return to_py_ret(register_buffer_internal(buffer, size));
+    return to_py_ret(register_buffer_internal(buffer, size, kWildcardLocation));
+}
+
+int RealClient::register_buffer(void *buffer, size_t size,
+                                const std::string &location) {
+    if (location.empty()) return -1;
+    return to_py_ret(register_buffer_internal(buffer, size, location));
 }
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(

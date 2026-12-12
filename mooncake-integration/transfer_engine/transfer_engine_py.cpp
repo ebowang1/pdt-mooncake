@@ -15,6 +15,7 @@
 #include "transfer_engine_py.h"
 
 #include <cassert>
+#include <cerrno>
 #include <numeric>
 #include <fstream>
 
@@ -1039,6 +1040,47 @@ void TransferEnginePy::batchTransferReadOnCuda(
 }
 #endif
 
+int TransferEnginePy::pauseTransfer(const std::string& local_dev,
+                                    const std::string& remote_agent,
+                                    const std::string& remote_dev, double ratio,
+                                    const std::string& direction) {
+    if (!engine_ || local_dev.empty() || remote_agent.empty() ||
+        remote_dev.empty()) {
+        return -EINVAL;
+    }
+    uint8_t direction_mask;
+    if (direction == "read") {
+        direction_mask = Transport::PAUSE_READ;
+    } else if (direction == "write") {
+        direction_mask = Transport::PAUSE_WRITE;
+    } else if (direction == "all") {
+        direction_mask = Transport::PAUSE_ALL;
+    } else {
+        LOG(WARNING) << "pauseTransfer: invalid direction '" << direction
+                     << "', expected read, write, or all";
+        return -EINVAL;
+    }
+
+    pybind11::gil_scoped_release release;
+    SegmentID segment_id = engine_->openSegment(remote_agent);
+    if (segment_id == static_cast<SegmentID>(-1)) return -ENOENT;
+    return engine_->pauseTransfer(local_dev, segment_id, remote_dev, ratio,
+                                  direction_mask);
+}
+
+int TransferEnginePy::resumeTransfer(const std::string& local_dev,
+                                     const std::string& remote_agent,
+                                     const std::string& remote_dev) {
+    if (!engine_ || local_dev.empty() || remote_agent.empty() ||
+        remote_dev.empty()) {
+        return -EINVAL;
+    }
+    pybind11::gil_scoped_release release;
+    SegmentID segment_id = engine_->openSegment(remote_agent);
+    if (segment_id == static_cast<SegmentID>(-1)) return -ENOENT;
+    return engine_->resumeTransfer(local_dev, segment_id, remote_dev);
+}
+
 int TransferEnginePy::warmupEfaSegment(const std::string& segment_name) {
 #ifdef USE_EFA
     pybind11::gil_scoped_release release;
@@ -1259,6 +1301,13 @@ PYBIND11_MODULE(engine, m) {
                  &TransferEnginePy::getFirstBufferAddress)
             .def("warmup_efa_segment", &TransferEnginePy::warmupEfaSegment,
                  py::arg("segment_name"))
+            .def("pause_transfer", &TransferEnginePy::pauseTransfer,
+                 py::arg("local_dev"), py::arg("remote_agent"),
+                 py::arg("remote_dev"), py::arg("ratio"),
+                 py::arg("direction") = "read")
+            .def("resume_transfer", &TransferEnginePy::resumeTransfer,
+                 py::arg("local_dev"), py::arg("remote_agent"),
+                 py::arg("remote_dev"))
             .def("get_notifies", &TransferEnginePy::getNotifies)
             .def("send_probe", &TransferEnginePy::sendProbe,
                  py::arg("peer_server_name"),

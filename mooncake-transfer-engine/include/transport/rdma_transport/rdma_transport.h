@@ -147,12 +147,13 @@ class RdmaTransport : public Transport {
     //   内部动作：解析 (local_dev → preferred_hca) 和 (remote_dev → preferred_hca)
     //            得到 (local_nic_names, peer_nic_paths)，对每个
     //            (local_nic × peer_nic_path) 组合查当前存在的 endpoint，
-    //            对命中的 endpoint 调 setPause(paused_type, ratio)。
+    //            对命中的 endpoint 调 setPause(paused_type, ratio, direction_mask)。
     //   语义（两档开关）：
     //     - ratio ∈ [0.0, 1.0]，但内部只区分 "0 vs 非 0"：
     //         ratio == 0.0 → 等价 resumeTransfer（不限任何 slice）。
-    //         ratio  > 0.0 → 命中介质的 READ slice 全部暂停（1.0 等价于 0.5
-    //                         等价于 0.1，具体数值不影响行为）。
+    //         ratio  > 0.0 → 命中介质和方向的 slice 全部暂停。
+    //     - 旧四参数接口固定暂停 READ；五参数接口接受 PAUSE_READ /
+    //       PAUSE_WRITE / PAUSE_ALL 位掩码。
     //     - 保留 ratio 浮点入参仅为对外 API 兼容；内部实现回退为两档后，
     //       中间档位的"按比例限流"由上层调度实现（例如时间分片 pause/resume）
     //       或未来通过 token bucket 机制接入。详见设计文档 §9.5A。
@@ -179,6 +180,9 @@ class RdmaTransport : public Transport {
     // ============================================================
     int pauseTransfer(const std::string &local_dev, SegmentID remote_segment,
                        const std::string &remote_dev, double ratio);
+    int pauseTransfer(const std::string &local_dev, SegmentID remote_segment,
+                       const std::string &remote_dev, double ratio,
+                       uint8_t direction_mask);
     int resumeTransfer(const std::string &local_dev, SegmentID remote_segment,
                         const std::string &remote_dev);
     int resumeAllForSegment(SegmentID remote_segment);
@@ -188,10 +192,11 @@ class RdmaTransport : public Transport {
     //   paused_type: Transport::Slice::MemoryType 编码
     //     0 (MEMORY_UNKNOWN) = resume（忽略 ratio，EP 的 pause 字段整体清零）
     //     >0 (MEMORY_DRAM / MEMORY_HBM / ...) = pause 指定介质
-    //   ratio: 0.0 → 等价 resume；(0.0, 1.0] → 按比例延后命中 slice。
+    //   ratio: 0.0 → 等价 resume；(0.0, 1.0] → 暂停命中 slice。
+    //   direction_mask: Transport::PauseDirectionMask 位掩码。
     int applyPause(const std::string &local_dev, SegmentID remote_segment,
                    const std::string &remote_dev, int paused_type,
-                   double ratio);
+                   double ratio, uint8_t direction_mask);
 
    private:
     std::vector<std::shared_ptr<RdmaContext>> context_list_;

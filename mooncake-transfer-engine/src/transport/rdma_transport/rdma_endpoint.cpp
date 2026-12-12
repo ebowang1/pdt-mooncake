@@ -917,6 +917,32 @@ const std::string RdmaEndPoint::toString() const {
         return "EndPoint: local " + context_.nicPath() + " (unconnected)";
 }
 
+size_t RdmaEndPoint::prepareSlicesForPause(
+    std::vector<Transport::Slice *> &slice_list, int paused_type,
+    uint8_t direction_mask) {
+    auto is_paused = [paused_type, direction_mask](Transport::Slice *slice) {
+        if (slice->memory_type != paused_type) return false;
+        const uint8_t slice_direction =
+            slice->opcode == Transport::TransferRequest::READ
+                ? Transport::PAUSE_READ
+                : Transport::PAUSE_WRITE;
+        return (direction_mask & slice_direction) != 0;
+    };
+    if (direction_mask == Transport::PAUSE_READ) {
+        // Preserve the existing READ-only fast path.
+        auto mid = std::partition(slice_list.begin(), slice_list.end(),
+                                  [&](Transport::Slice *slice) {
+                                      return !is_paused(slice);
+                                  });
+        return static_cast<size_t>(mid - slice_list.begin());
+    }
+    // Writes may have read-after-write / overwrite dependencies. Do not reorder
+    // them: submit only the ordered prefix before the first paused slice.
+    auto first_paused = std::find_if(slice_list.begin(), slice_list.end(),
+                                     is_paused);
+    return static_cast<size_t>(first_paused - slice_list.begin());
+}
+
 int RdmaEndPoint::submitPostSend(
     std::vector<Transport::Slice *> &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list) {
@@ -931,58 +957,17 @@ int RdmaEndPoint::submitPostSend(
     const size_t num_qp = qp_list_.size();
     if (slice_list.empty()) return 0;
 
-    // +++ Host-network QoS: 两档 pause 开关（简化版）。
-    //
-    //   pause_ == 0            -> fast path, no QoS, slice_list untouched.
-    //   pause_ == MemoryType T -> partition hit (memory_type == T &&
-    //                             opcode == READ) slices to the tail;
-    //                             only post the non-hit prefix this round.
-    //
-    //   The hit slices are NOT dropped - they remain in slice_list and
-    //   will be partitioned to the tail again on the next submitPostSend
-    //   call for this EP, until setPause(0) brings pause_ back to 0.
-    //
-    //   WRITE slices are never throttled (requirement: pause READ only);
-    //   this is baked into the partition predicate below.
-    //
-    //   Concurrency: this function holds lock_ in write mode and
-    //   slice_list is exclusively owned by the caller (WorkerPool), so
-    //   the reorder is safe. The pause_ load uses relaxed order; the
-    //   write path (setPause) also uses relaxed, which is sufficient
-    //   because any staleness is resolved on the next call -- there is
-    //   no cross-field invariant to protect.
-    //
-    //   History: earlier revisions tried to encode a fractional "ratio"
-    //   so 0 < ratio < 1 would throttle hit slices proportionally.
-    //   Measurements showed middle-ratio values do not actually scale
-    //   DRAM throughput because the WorkerPool call rate self-adjusts
-    //   to compensate (see design doc section 9.5A). The implementation
-    //   has been reduced to a two-level switch; the ratio parameter is
-    //   kept on the public pause_transfer API for forward-compat and
-    //   future mechanisms (e.g. token bucket) but is interpreted here
-    //   purely as "pause enabled vs disabled" (any ratio > 0 == on).
+    // Paused slices remain pending for the next round. READ-only retains the
+    // partition fast path; WRITE/ALL submit only an ordered prefix.
     size_t usable_count;
-    const int paused_type =
-        pause_.load(std::memory_order_relaxed);
+    const uint32_t pause_state = pause_.load(std::memory_order_relaxed);
+    const int paused_type = pauseType(pause_state);
     if (paused_type == 0) {
-        // Fast path: QoS disabled, slice_list untouched.
         usable_count = slice_list.size();
     } else {
-        auto mid = std::partition(
-            slice_list.begin(), slice_list.end(),
-            [paused_type](Transport::Slice *s) {
-                return s->memory_type != paused_type ||
-                       s->opcode != Transport::TransferRequest::READ;
-            });
-        const size_t non_hit =
-            static_cast<size_t>(mid - slice_list.begin());
-        usable_count = non_hit;
-
-        // Entire batch is hit slices: nothing to post this round. Yield
-        // so the worker thread doesn't hot-spin re-entering submitPostSend
-        // over and over. transferWorker only parks on
-        // submitted == processed; without the yield here, slices that
-        // stay PENDING forever would keep the worker at 100% CPU.
+        usable_count = prepareSlicesForPause(
+            slice_list, paused_type, pauseDirectionMask(pause_state));
+        // Avoid hot-spinning when every slice is paused.
         if (usable_count == 0) {
             std::this_thread::yield();
             return 0;

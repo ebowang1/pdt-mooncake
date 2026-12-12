@@ -57,6 +57,12 @@ class Transport {
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
     using NotifyDesc = TransferMetadata::NotifyDesc;
 
+    enum PauseDirectionMask : uint8_t {
+        PAUSE_READ = 1U << 0,
+        PAUSE_WRITE = 1U << 1,
+        PAUSE_ALL = PAUSE_READ | PAUSE_WRITE,
+    };
+
     struct TransferRequest {
         enum OpCode { READ, WRITE };
 
@@ -137,9 +143,7 @@ class Transport {
         // BufferDesc.location 的前缀分类（例如 "cpu:" / "numa:" → DRAM，
         // "cuda:" / "rocm:" / "hip:" → HBM）。
         //
-        // 当 EndPoint::pause_ == 1 时，RdmaEndPoint::submitPostSend 会把
-        // memory_type == MEMORY_DRAM 的 slice reorder 到队尾，优先发送
-        // 非 DRAM slice（HBM / UNKNOWN）。
+        // RdmaEndPoint::submitPostSend 据此和方向掩码过滤需要暂停的 slice。
         //
         // 用 int 而非 enum class：未来扩展新介质（CXL/SSD/…）无需改头文件 ABI。
         enum MemoryType : int {

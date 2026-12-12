@@ -244,6 +244,13 @@ class PyClient {
 
     virtual int register_buffer(void *buffer, size_t size) = 0;
 
+    // Optional media-aware registration. RealClient uses this to make DRAM/HBM
+    // pause filters match; other clients retain their legacy behavior.
+    virtual int register_buffer(void *buffer, size_t size,
+                                const std::string &location) {
+        return register_buffer(buffer, size);
+    }
+
     virtual int unregister_buffer(void *buffer) = 0;
 
     virtual int64_t get_into(const std::string &key, void *buffer,

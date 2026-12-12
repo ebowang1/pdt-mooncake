@@ -171,21 +171,24 @@ class TransferEngine {
     // Host-network QoS 控制面接口（v4，无状态 EP pause）
     //
     // 对发往 (local_dev, remote_segment, remote_dev) 这条拓扑路径的
-    // RDMA 传输发起节流 / 恢复请求。本版实现把 "pause" 翻译成"对匹配
-    // 的 RdmaEndPoint 置 pause_=1"，数据面 RdmaEndPoint::submitPostSend
-    // 在 pause_=1 时把 memory_type==MEMORY_DRAM 的 slice reorder 到
-    // 队尾，优先发非 DRAM slice。
+    // RDMA 传输发起节流 / 恢复请求。数据面只延后介质和方向均匹配的 slice。
+    // 旧四参数接口保持 READ-only；新接口可用 Transport::PAUSE_READ /
+    // PAUSE_WRITE / PAUSE_ALL 指定方向。
     //
-    //   - ratio ∈ (0.0, 1.0]：本版把 0<ratio<1.0 一律视作 pause；
-    //     ratio==1.0 等价于 resume。保留 ratio 为未来升级预留。
+    //   - ratio ∈ [0.0, 1.0]：0<ratio<=1.0 一律视作 pause；
+    //     ratio==0.0 等价于 resume。保留 ratio 为未来升级预留。
     //   - 无中间持久状态；EP 的 pause 字段即事实唯一真相。
     //   - 多规则命中同一 EP：Last-Writer-Wins。
-    //   - EP 重建一律从 0 开始（不继承）。
+    //   - EP 重建一律从 READ-only 的未暂停状态开始（不继承）。
+    //   - TENT 不支持 pause；resume 保持原有的幂等成功行为。
     //
     // 返回码：0 成功；-EINVAL / -ENOENT / -ENODEV 等负 errno。
     // ============================================================
     int pauseTransfer(const std::string& local_dev, SegmentID remote_segment,
                       const std::string& remote_dev, double ratio);
+    int pauseTransfer(const std::string& local_dev, SegmentID remote_segment,
+                      const std::string& remote_dev, double ratio,
+                      uint8_t direction_mask);
     int resumeTransfer(const std::string& local_dev, SegmentID remote_segment,
                        const std::string& remote_dev);
     int resumeAllForSegment(SegmentID remote_segment);

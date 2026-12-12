@@ -13,6 +13,7 @@
 #include "real_client.h"
 #include "types.h"
 #include "memory_alloc.h"
+#include "memory_location.h"
 #include "ssd_register_client.h"
 #include "device/accelerator_registry.h"
 
@@ -2684,14 +2685,16 @@ PYBIND11_MODULE(store, m) {
         .def(
             "register_buffer",
             [](MooncakeStorePyWrapper &self, uintptr_t buffer_ptr,
-               size_t size) {
-                // Register memory buffer for RDMA operations
+               size_t size, const std::string &location) {
+                // Location is optional for compatibility; Host KV pools should
+                // use cpu:<id> so RDMA DRAM pause filters match their slices.
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
                 py::gil_scoped_release release;
-                return self.store_->register_buffer(buffer, size);
+                return self.store_->register_buffer(buffer, size, location);
             },
             py::arg("buffer_ptr"), py::arg("size"),
-            "Register a memory buffer for direct access operations")
+            py::arg("location") = kWildcardLocation,
+            "Register a memory buffer with an optional media location")
         .def(
             "unregister_buffer",
             [](MooncakeStorePyWrapper &self, uintptr_t buffer_ptr) {

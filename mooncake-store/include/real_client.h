@@ -111,6 +111,9 @@ class RealClient : public PyClient {
 
     int register_buffer(void *buffer, size_t size);
 
+    int register_buffer(void *buffer, size_t size,
+                        const std::string &location);
+
     int unregister_buffer(void *buffer);
 
     struct WritableBufferRegion {
@@ -533,8 +536,8 @@ class RealClient : public PyClient {
         const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> register_buffer_internal(void *buffer,
-                                                           size_t size);
+    tl::expected<void, ErrorCode> register_buffer_internal(
+        void *buffer, size_t size, const std::string &location);
 
     struct RangedReadMetadata {
         QueryResult query_result;

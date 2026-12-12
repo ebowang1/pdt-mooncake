@@ -113,6 +113,7 @@ TransferEnginePy::TransferEnginePy() {
 }
 
 TransferEnginePy::~TransferEnginePy() {
+    unregisterPauseSignal();
     for (auto& handle : handle_map_) engine_->closeSegment(handle.second);
     handle_map_.clear();
     engine_.reset();
@@ -1081,6 +1082,142 @@ int TransferEnginePy::resumeTransfer(const std::string& local_dev,
     return engine_->resumeTransfer(local_dev, segment_id, remote_dev);
 }
 
+int TransferEnginePy::applyPauseTarget(const PauseTarget& target, bool pause) {
+    if (!engine_) return -EINVAL;
+    SegmentID segment_id = engine_->openSegment(target.remote_agent);
+    if (segment_id == static_cast<SegmentID>(-1)) return -ENOENT;
+    if (pause) {
+        return engine_->pauseTransfer(target.local_dev, segment_id,
+                                      target.remote_dev, 1.0,
+                                      target.direction_mask);
+    }
+    return engine_->resumeTransfer(target.local_dev, segment_id,
+                                   target.remote_dev);
+}
+
+int TransferEnginePy::registerPauseSignal(
+    uintptr_t signal_address, const std::string& local_dev,
+    const std::vector<std::string>& remote_agents,
+    const std::string& remote_dev, const std::string& direction,
+    int poll_interval_us, int watchdog_timeout_ms) {
+    if (!engine_ || signal_address == 0 || local_dev.empty() ||
+        remote_dev.empty() || remote_agents.empty() || poll_interval_us < 10 ||
+        watchdog_timeout_ms < 100) {
+        return -EINVAL;
+    }
+    uint8_t direction_mask;
+    if (direction == "read") {
+        direction_mask = Transport::PAUSE_READ;
+    } else if (direction == "write") {
+        direction_mask = Transport::PAUSE_WRITE;
+    } else if (direction == "all") {
+        direction_mask = Transport::PAUSE_ALL;
+    } else {
+        return -EINVAL;
+    }
+
+    unregisterPauseSignal();
+    {
+        std::lock_guard<std::mutex> lock(pause_watcher_mutex_);
+        pause_targets_.clear();
+        for (const auto& remote_agent : remote_agents) {
+            if (remote_agent.empty()) return -EINVAL;
+            pause_targets_.push_back(
+                {local_dev, remote_agent, remote_dev, direction_mask});
+        }
+        pause_watcher_stop_.store(false, std::memory_order_relaxed);
+        pause_watcher_active_.store(true, std::memory_order_relaxed);
+        pause_watcher_thread_ = std::thread(
+            &TransferEnginePy::watchPauseSignal, this, signal_address,
+            poll_interval_us, watchdog_timeout_ms);
+    }
+    return 0;
+}
+
+int TransferEnginePy::unregisterPauseSignal() {
+    if (pause_watcher_thread_.joinable()) {
+        pause_watcher_stop_.store(true, std::memory_order_relaxed);
+        pause_watcher_thread_.join();
+    }
+    pause_watcher_active_.store(false, std::memory_order_relaxed);
+    pause_watcher_stop_.store(false, std::memory_order_relaxed);
+    for (const auto& target : pause_targets_) {
+        // Best effort: teardown must not strand PENDING reads or writes.
+        if (applyPauseTarget(target, false) != 0) {
+            pause_watcher_errors_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    std::lock_guard<std::mutex> lock(pause_watcher_mutex_);
+    pause_targets_.clear();
+    return 0;
+}
+
+void TransferEnginePy::watchPauseSignal(uintptr_t signal_address,
+                                        int poll_interval_us,
+                                        int watchdog_timeout_ms) {
+    const auto* signal =
+        reinterpret_cast<volatile uint32_t*>(signal_address);
+    const auto poll_interval = std::chrono::microseconds(poll_interval_us);
+    const auto replay_interval = std::chrono::milliseconds(10);
+    const auto watchdog_timeout =
+        std::chrono::milliseconds(watchdog_timeout_ms);
+    bool previous_state = false;
+    bool watchdog_fired = false;
+    auto pause_started = std::chrono::steady_clock::now();
+    auto last_replay = pause_started - replay_interval;
+
+    while (!pause_watcher_stop_.load(std::memory_order_relaxed)) {
+        const bool paused = *signal != 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (!paused) {
+            if (previous_state) {
+                for (const auto& target : pause_targets_) {
+                    if (applyPauseTarget(target, false) != 0) {
+                        pause_watcher_errors_.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            previous_state = false;
+            watchdog_fired = false;
+            std::this_thread::sleep_for(poll_interval);
+            continue;
+        }
+
+        if (!previous_state) {
+            pause_started = now;
+            last_replay = now - replay_interval;
+            watchdog_fired = false;
+            previous_state = true;
+        }
+        if (watchdog_fired) {
+            std::this_thread::sleep_for(poll_interval);
+            continue;
+        }
+        // Reapply while paused to cover endpoints established after the edge.
+        if (now - last_replay >= replay_interval) {
+            for (const auto& target : pause_targets_) {
+                if (applyPauseTarget(target, true) != 0) {
+                    pause_watcher_errors_.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            }
+            last_replay = now;
+        }
+        if (now - pause_started >= watchdog_timeout) {
+            LOG(ERROR) << "RDMA pause watchdog fired after "
+                       << watchdog_timeout_ms
+                       << " ms; resuming targets until the next EP window";
+            for (const auto& target : pause_targets_) {
+                applyPauseTarget(target, false);
+            }
+            pause_watcher_errors_.fetch_add(1, std::memory_order_relaxed);
+            watchdog_fired = true;
+        }
+        std::this_thread::sleep_for(poll_interval);
+    }
+}
+
 int TransferEnginePy::warmupEfaSegment(const std::string& segment_name) {
 #ifdef USE_EFA
     pybind11::gil_scoped_release release;
@@ -1308,6 +1445,18 @@ PYBIND11_MODULE(engine, m) {
             .def("resume_transfer", &TransferEnginePy::resumeTransfer,
                  py::arg("local_dev"), py::arg("remote_agent"),
                  py::arg("remote_dev"))
+            .def("register_pause_signal", &TransferEnginePy::registerPauseSignal,
+                 py::arg("signal_address"), py::arg("local_dev"),
+                 py::arg("remote_agents"), py::arg("remote_dev"),
+                 py::arg("direction") = "read",
+                 py::arg("poll_interval_us") = 100,
+                 py::arg("watchdog_timeout_ms") = 5000,
+                 py::call_guard<py::gil_scoped_release>())
+            .def("unregister_pause_signal",
+                 &TransferEnginePy::unregisterPauseSignal,
+                 py::call_guard<py::gil_scoped_release>())
+            .def("pause_watcher_active", &TransferEnginePy::pauseWatcherActive)
+            .def("pause_watcher_errors", &TransferEnginePy::pauseWatcherErrors)
             .def("get_notifies", &TransferEnginePy::getNotifies)
             .def("send_probe", &TransferEnginePy::sendProbe,
                  py::arg("peer_server_name"),

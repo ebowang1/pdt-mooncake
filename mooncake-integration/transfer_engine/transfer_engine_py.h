@@ -18,10 +18,14 @@
 #include <sys/time.h>
 
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <stack>
+#include <thread>
 #include <vector>
 
 #include "common/base/status.h"
@@ -176,6 +180,24 @@ class TransferEnginePy {
                        const std::string &remote_agent,
                        const std::string &remote_dev);
 
+    // Watch a GPU-mapped host signal without involving the prefetch thread.
+    // While paused, targets are replayed periodically so late/new endpoints
+    // inherit the state. A timeout resumes all targets until the next window.
+    int registerPauseSignal(uintptr_t signal_address,
+                            const std::string &local_dev,
+                            const std::vector<std::string> &remote_agents,
+                            const std::string &remote_dev,
+                            const std::string &direction = "read",
+                            int poll_interval_us = 100,
+                            int watchdog_timeout_ms = 5000);
+    int unregisterPauseSignal();
+    bool pauseWatcherActive() const {
+        return pause_watcher_active_.load(std::memory_order_relaxed);
+    }
+    uint64_t pauseWatcherErrors() const {
+        return pause_watcher_errors_.load(std::memory_order_relaxed);
+    }
+
     int writeBytesToBuffer(uintptr_t dest_address, char *src_ptr,
                            size_t length) {
         memcpy((void *)dest_address, (void *)src_ptr, length);
@@ -213,6 +235,17 @@ class TransferEnginePy {
     uintptr_t getEnginePtr() const { return (uintptr_t)engine_.get(); }
 
    private:
+    struct PauseTarget {
+        std::string local_dev;
+        std::string remote_agent;
+        std::string remote_dev;
+        uint8_t direction_mask;
+    };
+
+    int applyPauseTarget(const PauseTarget &target, bool pause);
+    void watchPauseSignal(uintptr_t signal_address, int poll_interval_us,
+                          int watchdog_timeout_ms);
+
     char *allocateRawBuffer(size_t capacity);
 
     int findClassId(size_t size);
@@ -229,6 +262,13 @@ class TransferEnginePy {
     std::unordered_set<char *> large_buffer_list_;
     std::unordered_map<std::string, Transport::SegmentHandle> handle_map_;
     bool auto_discovery_;
+
+    std::mutex pause_watcher_mutex_;
+    std::thread pause_watcher_thread_;
+    std::vector<PauseTarget> pause_targets_;
+    std::atomic<bool> pause_watcher_stop_{false};
+    std::atomic<bool> pause_watcher_active_{false};
+    std::atomic<uint64_t> pause_watcher_errors_{0};
 
     uint64_t transfer_timeout_nsec_;
 };

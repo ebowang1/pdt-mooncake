@@ -1,0 +1,33 @@
+name: Release Non-CUDA
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  # manylinux2_28 for the toolchain only (USE_CUDA=OFF); keeps the glibc floor
+  # aligned with the CUDA wheels.
+  build:
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      runner: ubuntu-22.04
+      container: pytorch/manylinux2_28-builder:cuda12.8
+      cuda: container
+      variant-flag: NON_CUDA_BUILD
+      cmake-args: >-
+        -DBUILD_UNIT_TESTS=OFF -DUSE_HTTP=ON -DUSE_ETCD=ON -DUSE_CUDA=OFF -DWITH_EP=OFF
+        -DSTORE_USE_ETCD=ON -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Release
+      artifact-prefix: mooncake-wheel-non-cuda
+
+  publish-release:
+    if: ${{ !contains(github.ref_name, '-') }}
+    needs: build
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/_publish-wheel.yaml
+    with:
+      artifact-pattern: 'mooncake-wheel-non-cuda*'
+    secrets:
+      pypi-token: ${{ secrets.PYPI_API_TOKEN }}

@@ -1,0 +1,1500 @@
+// Copyright 2024 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "transfer_metadata.h"
+
+#include <json/value.h>
+
+#include <cassert>
+#include <set>
+#include <algorithm>
+#include <chrono>
+#include <exception>
+
+#include "common.h"
+#include "config.h"
+#include "error.h"
+#include "transfer_metadata_plugin.h"
+
+namespace mooncake {
+#ifdef ENABLE_MULTI_PROTOCOL
+// Split comma-separated protocol string into vector
+static std::vector<std::string> splitProtocols(const std::string &protocols) {
+    std::vector<std::string> result;
+    std::stringstream ss(protocols);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) result.push_back(item);
+    }
+    return result;
+}
+#endif
+
+static inline std::string extractProtocolFromConnString(
+    const std::string &conn_string) {
+    std::size_t pos = conn_string.find("://");
+    if (pos != std::string::npos) {
+        return conn_string.substr(0, pos);
+    }
+    return "etcd";
+}
+
+struct TransferNotifyUtil {
+    static Json::Value encode(const TransferMetadata::NotifyDesc &desc) {
+        Json::Value root;
+        root["name"] = desc.name;
+        root["notify_msg"] = desc.notify_msg;
+        return root;
+    }
+
+    static int decode(Json::Value root, TransferMetadata::NotifyDesc &desc) {
+        desc.name = root["name"].asString();
+        desc.notify_msg = root["notify_msg"].asString();
+        return 0;
+    }
+};
+
+struct TransferHandshakeUtil {
+    static Json::Value encode(const TransferMetadata::HandShakeDesc &desc) {
+        Json::Value root;
+        root["local_nic_path"] = desc.local_nic_path;
+        root["local_lid"] = desc.local_lid;
+        root["local_gid"] = desc.local_gid;
+        root["peer_nic_path"] = desc.peer_nic_path;
+#ifdef USE_BAREX
+        root["barex_port"] = desc.barex_port;
+#endif
+        Json::Value qpNums(Json::arrayValue);
+        for (const auto &qp : desc.qp_num) qpNums.append(qp);
+        root["qp_num"] = qpNums;
+        if (desc.ready_ack_supported || desc.ready_ack)
+            root["ready_ack"] = desc.ready_ack;
+        root["reply_msg"] = desc.reply_msg;
+#ifdef USE_EFA
+        root["efa_addr"] = desc.efa_addr;  // EFA endpoint address
+#endif
+#ifdef USE_CXI
+        root["cxi_addr"] = desc.cxi_addr;
+#endif
+
+#ifdef USE_UB
+        Json::Value jettyNums(Json::arrayValue);
+        for (const auto &jetty : desc.jetty_num) jettyNums.append(jetty);
+        root["jetty_num"] = jettyNums;
+        LOG(INFO) << "Encode: local_nic_path is " << desc.local_nic_path
+                  << " peer_nic_path is " << desc.peer_nic_path
+                  << " jetty_num size is " << desc.jetty_num.size();
+#endif
+        return root;
+    }
+
+    static int decode(Json::Value root, TransferMetadata::HandShakeDesc &desc) {
+        desc.local_nic_path = root["local_nic_path"].asString();
+        if (root.isMember("local_lid") && root["local_lid"].isUInt()) {
+            desc.local_lid = root["local_lid"].asUInt();
+        } else {
+            desc.local_lid = 0;
+        }
+        if (root.isMember("local_gid") && root["local_gid"].isString()) {
+            desc.local_gid = root["local_gid"].asString();
+        } else {
+            desc.local_gid.clear();
+        }
+        desc.peer_nic_path = root["peer_nic_path"].asString();
+#ifdef USE_BAREX
+        desc.barex_port = root["barex_port"].asInt();
+#endif
+        for (const auto &qp : root["qp_num"])
+            desc.qp_num.push_back(qp.asUInt());
+        desc.ready_ack_supported = root.isMember("ready_ack");
+        if (desc.ready_ack_supported && root["ready_ack"].isBool()) {
+            desc.ready_ack = root["ready_ack"].asBool();
+        } else {
+            desc.ready_ack = false;
+        }
+        desc.reply_msg = root["reply_msg"].asString();
+#ifdef USE_EFA
+        desc.efa_addr = root["efa_addr"].asString();  // EFA endpoint address
+#endif
+
+#ifdef USE_CXI
+        desc.cxi_addr = root["cxi_addr"].asString();
+#endif
+
+#ifdef USE_UB
+        for (const auto &jetty : root["jetty_num"]) {
+            desc.jetty_num.push_back(jetty.asUInt());
+        }
+        LOG(INFO) << "Decode: remote_nic_path is " << desc.local_nic_path
+                  << " peer_nic_path is " << desc.peer_nic_path
+                  << " jetty_num size is " << desc.jetty_num.size();
+#endif
+        return 0;
+    }
+};
+
+TransferMetadata::TransferMetadata(const std::string &conn_string) {
+    next_segment_id_.store(1);
+
+    std::string protocol = extractProtocolFromConnString(conn_string);
+    std::string custom_key;
+
+    const char *custom_prefix = std::getenv("MC_METADATA_CLUSTER_ID");
+    if (custom_prefix != nullptr && strlen(custom_prefix) > 0) {
+        custom_key = custom_prefix;
+
+        if (!custom_key.empty() && custom_key.back() != '/') {
+            custom_key += '/';
+        }
+        LOG(INFO) << "Using metadata cluster ID: mooncake/" << custom_key;
+    }
+
+    common_key_prefix_ = "mooncake/" + custom_key;
+    rpc_meta_prefix_ = common_key_prefix_ + "rpc_meta/";
+
+    handshake_plugin_ = HandShakePlugin::Create(conn_string);
+    if (!handshake_plugin_) {
+        LOG(ERROR)
+            << "Unable to create metadata handshake plugin with conn string: "
+            << conn_string;
+    }
+    if (conn_string == P2PHANDSHAKE) {
+        p2p_handshake_mode_ = true;
+        startMetadataRefreshPollingIfNeeded();
+        return;
+    }
+    storage_plugin_ = MetadataStoragePlugin::Create(conn_string);
+    if (!storage_plugin_) {
+        LOG(ERROR)
+            << "Unable to create metadata storage plugin with conn string "
+            << conn_string;
+    }
+    startMetadataRefreshPollingIfNeeded();
+}
+
+TransferMetadata::~TransferMetadata() {
+    stopMetadataRefreshPollingThread();
+    handshake_plugin_.reset();
+    storage_plugin_.reset();
+}
+
+void TransferMetadata::startMetadataRefreshPollingIfNeeded() {
+    const auto &config = globalConfig();
+    if (!config.metacache || config.te_metadata_refresh_interval_seconds == 0) {
+        return;
+    }
+    if (!p2p_handshake_mode_ && !storage_plugin_) {
+        return;
+    }
+
+    const auto refresh_interval_seconds =
+        config.te_metadata_refresh_interval_seconds;
+    should_stop_metadata_refresh_thread_ = false;
+    metadata_refresh_thread_ = std::thread([this, refresh_interval_seconds]() {
+        metadataRefreshPollingLoop(refresh_interval_seconds);
+    });
+    LOG(INFO) << "TE metadata refresh polling enabled, interval_seconds="
+              << refresh_interval_seconds;
+}
+
+void TransferMetadata::stopMetadataRefreshPollingThread() {
+    should_stop_metadata_refresh_thread_ = true;
+    metadata_refresh_cv_.notify_all();
+    if (metadata_refresh_thread_.joinable()) {
+        metadata_refresh_thread_.join();
+    }
+}
+
+void TransferMetadata::metadataRefreshPollingLoop(
+    uint64_t refresh_interval_seconds) {
+    std::unique_lock<std::mutex> lock(metadata_refresh_mutex_);
+    while (!should_stop_metadata_refresh_thread_) {
+        if (metadata_refresh_cv_.wait_for(
+                lock, std::chrono::seconds(refresh_interval_seconds), [this]() {
+                    return should_stop_metadata_refresh_thread_.load();
+                })) {
+            break;
+        }
+        lock.unlock();
+        try {
+            int ret = syncSegmentCache("");
+            if (ret) {
+                LOG(WARNING)
+                    << "TE metadata refresh polling failed, ret=" << ret;
+            }
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Exception in TE metadata refresh polling: "
+                       << e.what();
+        } catch (...) {
+            LOG(ERROR) << "Unknown exception in TE metadata refresh polling";
+        }
+        lock.lock();
+    }
+}
+
+std::string TransferMetadata::getFullMetadataKey(
+    const std::string &segment_name) const {
+    if (segment_name.empty()) {
+        LOG(WARNING) << "Empty segment_name provided to getFullMetadataKey";
+        return common_key_prefix_ + "ram/";
+    }
+
+    auto pos = segment_name.find("/");
+    if (pos == segment_name.npos) {
+        // Simple segment name without path
+        return common_key_prefix_ + "ram/" + segment_name;
+    } else {
+        // Segment name already contains path
+        return common_key_prefix_ + segment_name;
+    }
+}
+
+int TransferMetadata::receivePeerNotify(const Json::Value &peer_json,
+                                        Json::Value &local_json) {
+    RWSpinlock::WriteGuard guard(notify_lock_);
+    TransferMetadata::NotifyDesc peer_notify, local_reply;
+    TransferNotifyUtil::decode(peer_json, peer_notify);
+    notifys.push_back(peer_notify);
+    // reply
+    local_reply.name = "";
+    local_reply.notify_msg = "success";
+    local_json = TransferNotifyUtil::encode(local_reply);
+    return 0;
+}
+
+int TransferMetadata::receivePeerProbe(const Json::Value &peer_json,
+                                       Json::Value &local_json) {
+    (void)peer_json;
+    local_json = Json::Value(Json::objectValue);
+    local_json["status"] = "success";
+    return 0;
+}
+
+int TransferMetadata::getNotifies(std::vector<NotifyDesc> &notifies) {
+    RWSpinlock::WriteGuard guard(notify_lock_);
+    if (notifys.size() > 0) {
+        std::move(notifys.begin(), notifys.end(), std::back_inserter(notifies));
+        notifys.clear();
+    }
+    return 0;
+}
+
+#ifdef ENABLE_MULTI_PROTOCOL
+static int encodeMultiProtocolSegmentDesc(
+    const std::vector<std::string> &protocols,
+    const TransferMetadata::SegmentDesc &desc, Json::Value &segmentJSON) {
+    // Multi-protocol encoding for CXL+TCP or CXL+RDMA combination
+    segmentJSON["name"] = desc.name;
+    if (!desc.rdma_server_name.empty()) {
+        segmentJSON["rdma_server_name"] = desc.rdma_server_name;
+    }
+    Json::Value protocolJSON(Json::arrayValue);
+    for (const auto &proto : protocols) {
+        if (proto == "rdma") {
+            Json::Value devicesJSON(Json::arrayValue);
+            for (const auto &device : desc.devices) {
+                Json::Value deviceJSON;
+                deviceJSON["name"] = device.name;
+                deviceJSON["lid"] = device.lid;
+                deviceJSON["gid"] = device.gid;
+                devicesJSON.append(deviceJSON);
+            }
+            segmentJSON["devices"] = devicesJSON;
+            segmentJSON["priority_matrix"] = desc.topology.toJson();
+        } else if (proto == "cxl") {
+            segmentJSON["cxl_name"] = desc.cxl_name;
+            segmentJSON["cxl_base_addr"] =
+                static_cast<Json::UInt64>(desc.cxl_base_addr);
+        }
+        protocolJSON.append(proto);
+    }
+
+    Json::Value buffersJSON(Json::arrayValue);
+    for (const auto &buffer : desc.buffers) {
+        Json::Value bufferJSON;
+        bufferJSON["name"] = buffer.name;
+        bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+        bufferJSON["protocol"] = buffer.protocol;
+
+        if (buffer.protocol == "cxl") {
+            bufferJSON["offset"] = static_cast<Json::UInt64>(buffer.offset);
+        } else if (buffer.protocol == "rdma") {
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            Json::Value rkeyJSON(Json::arrayValue);
+            for (auto &entry : buffer.rkey) rkeyJSON.append(entry);
+            bufferJSON["rkey"] = rkeyJSON;
+            Json::Value lkeyJSON(Json::arrayValue);
+            for (auto &entry : buffer.lkey) lkeyJSON.append(entry);
+            bufferJSON["lkey"] = lkeyJSON;
+        } else if (buffer.protocol == "tcp") {
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+        } else if (buffer.protocol == "hip" || buffer.protocol == "maca") {
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["shm_name"] = buffer.shm_name;
+        }
+        buffersJSON.append(bufferJSON);
+    }
+    segmentJSON["buffers"] = buffersJSON;
+    segmentJSON["protocol"] = protocolJSON;
+    segmentJSON["tcp_data_port"] = desc.tcp_data_port;
+    segmentJSON["tcp_proto_version"] = desc.tcp_proto_version;
+    segmentJSON["timestamp"] = getCurrentDateTime();
+
+    return 0;
+}
+#endif
+
+int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
+                                        Json::Value &segmentJSON) {
+#ifdef ENABLE_MULTI_PROTOCOL
+    // A segment is multi-protocol when more than one transport registered
+    // buffers on it (e.g. tcp+hip or rdma+hip for intra-node disagg). Every
+    // protocol must have a per-buffer emitter below; otherwise its buffers
+    // would be silently dropped.
+    std::vector<std::string> protocols = splitProtocols(desc.protocol);
+    bool is_multi_protocol = false;
+    if (protocols.size() >= 2) {
+        is_multi_protocol = true;
+        for (const auto &proto : protocols) {
+            if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
+                proto != "hip" && proto != "maca") {
+                is_multi_protocol = false;
+                break;
+            }
+        }
+        if (!is_multi_protocol) {
+            LOG(ERROR) << "Unsupported multi-protocol combination: "
+                       << desc.protocol
+                       << ". Only cxl, tcp, rdma, hip and maca may be "
+                          "combined.";
+            return ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    // If multi-protocol scenario, use multi-protocol encoding
+    if (is_multi_protocol) {
+        return encodeMultiProtocolSegmentDesc(protocols, desc, segmentJSON);
+    }
+#endif
+
+    segmentJSON["name"] = desc.name;
+    segmentJSON["protocol"] = desc.protocol;
+    segmentJSON["tcp_data_port"] = desc.tcp_data_port;
+    segmentJSON["tcp_proto_version"] = desc.tcp_proto_version;
+    segmentJSON["timestamp"] = getCurrentDateTime();
+    if (!desc.rdma_server_name.empty()) {
+        segmentJSON["rdma_server_name"] = desc.rdma_server_name;
+    }
+
+    if (segmentJSON["protocol"] == "rdma" ||
+        segmentJSON["protocol"] == "barex" ||
+        segmentJSON["protocol"] == "efa" || segmentJSON["protocol"] == "cxi") {
+        Json::Value devicesJSON(Json::arrayValue);
+        for (const auto &device : desc.devices) {
+            Json::Value deviceJSON;
+            deviceJSON["name"] = device.name;
+            deviceJSON["lid"] = device.lid;
+            deviceJSON["gid"] = device.gid;
+            devicesJSON.append(deviceJSON);
+        }
+        segmentJSON["devices"] = devicesJSON;
+
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            Json::Value rkeyJSON(Json::arrayValue);
+            for (auto &entry : buffer.rkey) rkeyJSON.append(entry);
+            bufferJSON["rkey"] = rkeyJSON;
+            Json::Value lkeyJSON(Json::arrayValue);
+            for (auto &entry : buffer.lkey) lkeyJSON.append(entry);
+            bufferJSON["lkey"] = lkeyJSON;
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+        segmentJSON["priority_matrix"] = desc.topology.toJson();
+    } else if (segmentJSON["protocol"] == "ub") {
+        Json::Value devicesJSON(Json::arrayValue);
+        for (const auto &device : desc.devices) {
+            Json::Value deviceJSON;
+            deviceJSON["name"] = device.name;
+            deviceJSON["eid"] = device.eid;
+            devicesJSON.append(deviceJSON);
+        }
+        segmentJSON["devices"] = devicesJSON;
+
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            Json::Value tsegJSON(Json::arrayValue);
+            for (auto &entry : buffer.tseg) tsegJSON.append(entry);
+            bufferJSON["tseg"] = tsegJSON;
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+        segmentJSON["priority_matrix"] = desc.topology.toJson();
+    } else if (segmentJSON["protocol"] == "tcp") {
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+    } else if (segmentJSON["protocol"] == "ascend") {
+        Json::Value devicesJSON(Json::arrayValue);
+        for (const auto &device : desc.devices) {
+            Json::Value deviceJSON;
+            deviceJSON["name"] = device.name;
+            deviceJSON["lid"] = device.lid;
+            devicesJSON.append(deviceJSON);
+        }
+        segmentJSON["devices"] = devicesJSON;
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+
+        Json::Value rankInfoJSON;
+        rankInfoJSON["rankId"] =
+            static_cast<Json::UInt64>(desc.rank_info.rankId);
+        rankInfoJSON["hostIp"] = desc.rank_info.hostIp;
+        rankInfoJSON["hostPort"] =
+            static_cast<Json::UInt64>(desc.rank_info.hostPort);
+        rankInfoJSON["deviceLogicId"] =
+            static_cast<Json::UInt64>(desc.rank_info.deviceLogicId);
+        rankInfoJSON["devicePhyId"] =
+            static_cast<Json::UInt64>(desc.rank_info.devicePhyId);
+        rankInfoJSON["deviceType"] =
+            static_cast<Json::UInt64>(desc.rank_info.deviceType);
+        rankInfoJSON["deviceIp"] = desc.rank_info.deviceIp;
+        rankInfoJSON["devicePort"] =
+            static_cast<Json::UInt64>(desc.rank_info.devicePort);
+        rankInfoJSON["pid"] = static_cast<Json::UInt64>(desc.rank_info.pid);
+        Json::Value endpointsJSON(Json::arrayValue);
+        for (const auto &endpoint : desc.rank_info.endpoints) {
+            endpointsJSON.append(endpoint);
+        }
+        rankInfoJSON["endpoints"] = endpointsJSON;
+
+        segmentJSON["rank_info"] = rankInfoJSON;
+    } else if (segmentJSON["protocol"] == "nvlink" ||
+               segmentJSON["protocol"] == "nvlink_intra" ||
+               segmentJSON["protocol"] == "hip" ||
+               segmentJSON["protocol"] == "maca" ||
+               segmentJSON["protocol"] == "ubshmem" ||
+               segmentJSON["protocol"] == "sunrise_link") {
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            bufferJSON["shm_name"] = buffer.shm_name;
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+    } else if (segmentJSON["protocol"] == "cxl") {
+        segmentJSON["cxl_name"] = desc.cxl_name;
+        segmentJSON["cxl_base_addr"] =
+            static_cast<Json::UInt64>(desc.cxl_base_addr);
+        Json::Value buffersJSON(Json::arrayValue);
+        for (const auto &buffer : desc.buffers) {
+            Json::Value bufferJSON;
+            bufferJSON["name"] = buffer.name;
+            bufferJSON["offset"] = static_cast<Json::UInt64>(buffer.offset);
+            bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
+            buffersJSON.append(bufferJSON);
+        }
+        segmentJSON["buffers"] = buffersJSON;
+    } else {
+        LOG(ERROR) << "Unsupported segment descriptor for register, name "
+                   << desc.name << " protocol " << desc.protocol;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::updateSegmentDesc(const std::string &segment_name,
+                                        const SegmentDesc &desc) {
+    if (p2p_handshake_mode_) {
+        return 0;
+    }
+
+    Json::Value segmentJSON;
+    int ret = encodeSegmentDesc(desc, segmentJSON);
+    if (ret) {
+        return ret;
+    }
+
+    if (!storage_plugin_->set(getFullMetadataKey(segment_name), segmentJSON)) {
+        LOG(ERROR) << "Failed to register segment descriptor, name "
+                   << desc.name << " protocol " << desc.protocol;
+        return ERR_METADATA;
+    }
+
+    return 0;
+}
+
+int TransferMetadata::removeSegmentDesc(const std::string &segment_name) {
+    if (p2p_handshake_mode_) {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto iter = segment_name_to_id_map_.find(segment_name);
+        if (iter != segment_name_to_id_map_.end()) {
+            LOG(INFO) << "removeSegmentDesc " << segment_name << " finish";
+            segment_id_to_desc_map_.erase(iter->second);
+            segment_name_to_id_map_.erase(iter);
+        } else {
+            LOG(INFO) << "removeSegmentDesc " << segment_name
+                      << " not found, already removed maybe";
+        }
+        return 0;
+    }
+    if (!storage_plugin_->remove(getFullMetadataKey(segment_name))) {
+        LOG(ERROR) << "Failed to unregister segment descriptor, name "
+                   << segment_name;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+#ifdef ENABLE_MULTI_PROTOCOL
+static std::shared_ptr<TransferMetadata::SegmentDesc>
+decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
+                               const std::string &segment_name) {
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = segmentJSON["name"].asString();
+    desc->tcp_data_port = segmentJSON["tcp_data_port"].asInt();
+    desc->tcp_proto_version = segmentJSON.isMember("tcp_proto_version")
+                                  ? segmentJSON["tcp_proto_version"].asInt()
+                                  : 1;
+    if (segmentJSON.isMember("timestamp"))
+        desc->timestamp = segmentJSON["timestamp"].asString();
+    if (segmentJSON.isMember("rdma_server_name"))
+        desc->rdma_server_name = segmentJSON["rdma_server_name"].asString();
+
+    for (const auto &protocolStr : segmentJSON["protocol"]) {
+        std::string proto = protocolStr.asString();
+        if (!desc->protocol.empty()) desc->protocol += ",";
+        desc->protocol += proto;
+
+        if (proto == "rdma") {
+            if (desc->devices.empty()) {
+                for (const auto &deviceJSON : segmentJSON["devices"]) {
+                    TransferMetadata::DeviceDesc device;
+                    device.name = deviceJSON["name"].asString();
+                    device.lid = deviceJSON["lid"].asUInt();
+                    device.gid = deviceJSON["gid"].asString();
+                    if (device.name.empty() || device.gid.empty()) {
+                        LOG(WARNING) << "Corrupted segment descriptor, name "
+                                     << segment_name << " protocol " << proto;
+                        return nullptr;
+                    }
+                    desc->devices.push_back(device);
+                }
+
+                int ret = desc->topology.parse(
+                    segmentJSON["priority_matrix"].toStyledString());
+                if (ret) {
+                    LOG(WARNING) << "Corrupted segment descriptor, name "
+                                 << segment_name << " protocol " << proto;
+                }
+            }
+        } else if (proto == "cxl") {
+            desc->cxl_name = segmentJSON["cxl_name"].asString();
+            desc->cxl_base_addr = segmentJSON["cxl_base_addr"].asUInt64();
+        }
+    }
+
+    for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        std::string buffer_protocol = bufferJSON["protocol"].asString();
+
+        if (buffer_protocol == "cxl") {
+            TransferMetadata::BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.offset = bufferJSON["offset"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            buffer.protocol = buffer_protocol;
+            if (buffer.name.empty() || !buffer.length) {
+                LOG(WARNING)
+                    << "Corrupted segment descriptor, name " << segment_name
+                    << " buffer_protocol " << buffer_protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        } else if (buffer_protocol == "rdma") {
+            TransferMetadata::BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            buffer.protocol = buffer_protocol;
+            for (const auto &rkeyJSON : bufferJSON["rkey"])
+                buffer.rkey.push_back(
+                    static_cast<decltype(buffer.rkey)::value_type>(
+                        rkeyJSON.asUInt64()));
+            for (const auto &lkeyJSON : bufferJSON["lkey"])
+                buffer.lkey.push_back(
+                    static_cast<decltype(buffer.lkey)::value_type>(
+                        lkeyJSON.asUInt64()));
+            if (buffer.name.empty() || !buffer.addr || !buffer.length ||
+                buffer.rkey.empty() ||
+                buffer.rkey.size() != buffer.lkey.size()) {
+                LOG(WARNING)
+                    << "Corrupted segment descriptor, name " << segment_name
+                    << " buffer_protocol " << buffer_protocol << ", "
+                    << buffer.name << ", " << buffer.addr << ", "
+                    << buffer.length << ", " << buffer.rkey.size() << ", "
+                    << buffer.lkey.size();
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        } else if (buffer_protocol == "tcp") {
+            TransferMetadata::BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            buffer.protocol = buffer_protocol;
+            if (buffer.name.empty() || !buffer.addr || !buffer.length) {
+                LOG(WARNING)
+                    << "Corrupted segment descriptor, name " << segment_name
+                    << " buffer_protocol " << buffer_protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        } else if (buffer_protocol == "hip" || buffer_protocol == "maca") {
+            TransferMetadata::BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            buffer.shm_name = bufferJSON["shm_name"].asString();
+            buffer.protocol = buffer_protocol;
+            if (buffer.name.empty() || !buffer.addr || !buffer.length ||
+                buffer.shm_name.empty()) {
+                LOG(WARNING)
+                    << "Corrupted segment descriptor, name " << segment_name
+                    << " buffer_protocol " << buffer_protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+    }
+
+    return desc;
+}
+#endif
+
+std::shared_ptr<TransferMetadata::SegmentDesc>
+TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
+                                    const std::string &segment_name) {
+#ifdef ENABLE_MULTI_PROTOCOL
+    // Check if this is a multi-protocol scenario (CXL+TCP or CXL+RDMA)
+    bool is_multi_protocol = false;
+    if (segmentJSON["protocol"].isArray()) {
+        size_t proto_count = segmentJSON["protocol"].size();
+        if (proto_count >= 2) {
+            // Every protocol must have a per-buffer parser in
+            // decodeMultiProtocolSegmentDesc below.
+            is_multi_protocol = true;
+            for (const auto &protocolStr : segmentJSON["protocol"]) {
+                std::string proto = protocolStr.asString();
+                if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
+                    proto != "hip" && proto != "maca") {
+                    is_multi_protocol = false;
+                    break;
+                }
+            }
+            if (!is_multi_protocol) {
+                LOG(ERROR)
+                    << "Unsupported multi-protocol combination in segment: "
+                    << segment_name
+                    << ". Only cxl, tcp, rdma, hip and maca may be combined.";
+                return nullptr;
+            }
+        }
+    }
+
+    // If multi-protocol scenario, use multi-protocol decoding
+    if (is_multi_protocol) {
+        return decodeMultiProtocolSegmentDesc(segmentJSON, segment_name);
+    }
+#endif
+
+    auto desc = std::make_shared<SegmentDesc>();
+    desc->name = segmentJSON["name"].asString();
+    desc->protocol = segmentJSON["protocol"].asString();
+    desc->tcp_data_port = segmentJSON["tcp_data_port"].asInt();
+    desc->tcp_proto_version = segmentJSON.isMember("tcp_proto_version")
+                                  ? segmentJSON["tcp_proto_version"].asInt()
+                                  : 1;
+    if (segmentJSON.isMember("timestamp"))
+        desc->timestamp = segmentJSON["timestamp"].asString();
+    if (segmentJSON.isMember("rdma_server_name"))
+        desc->rdma_server_name = segmentJSON["rdma_server_name"].asString();
+
+    if (desc->protocol == "rdma" || desc->protocol == "barex" ||
+        desc->protocol == "efa" || desc->protocol == "cxi") {
+        for (const auto &deviceJSON : segmentJSON["devices"]) {
+            DeviceDesc device;
+            device.name = deviceJSON["name"].asString();
+            device.lid = deviceJSON["lid"].asUInt();
+            device.gid = deviceJSON["gid"].asString();
+            if (device.name.empty() || device.gid.empty()) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->devices.push_back(device);
+        }
+
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            for (const auto &rkeyJSON : bufferJSON["rkey"])
+                buffer.rkey.push_back(
+                    static_cast<decltype(buffer.rkey)::value_type>(
+                        rkeyJSON.asUInt64()));
+            for (const auto &lkeyJSON : bufferJSON["lkey"])
+                buffer.lkey.push_back(
+                    static_cast<decltype(buffer.lkey)::value_type>(
+                        lkeyJSON.asUInt64()));
+            if (buffer.name.empty() || !buffer.addr || !buffer.length ||
+                buffer.rkey.empty() ||
+                buffer.rkey.size() != buffer.lkey.size()) {
+                LOG(WARNING)
+                    << "Corrupted segment descriptor, name " << segment_name
+                    << " protocol " << desc->protocol << ", " << buffer.name
+                    << ", " << buffer.addr << ", " << buffer.length << ", "
+                    << buffer.rkey.size() << ", " << buffer.lkey.size();
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+
+        int ret = desc->topology.parse(
+            segmentJSON["priority_matrix"].toStyledString());
+        if (ret) {
+            LOG(WARNING) << "Corrupted segment descriptor, name "
+                         << segment_name << " protocol " << desc->protocol;
+        }
+    } else if (desc->protocol == "ub") {
+        for (const auto &deviceJSON : segmentJSON["devices"]) {
+            DeviceDesc device;
+            device.name = deviceJSON["name"].asString();
+            device.eid = deviceJSON["eid"].asString();
+            if (device.name.empty() || device.eid.empty()) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->devices.push_back(device);
+        }
+
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            for (const auto &tsegJSON : bufferJSON["tseg"]) {
+                buffer.tseg.push_back(tsegJSON.asString());
+            }
+            if (buffer.name.empty() || !buffer.addr || !buffer.length ||
+                buffer.tseg.empty()) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+
+        int ret = desc->topology.parse(
+            segmentJSON["priority_matrix"].toStyledString());
+        if (ret) {
+            LOG(WARNING) << "Corrupted segment descriptor, name "
+                         << segment_name << " protocol " << desc->protocol;
+        }
+    } else if (desc->protocol == "tcp") {
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            if (buffer.name.empty() || !buffer.addr || !buffer.length) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+    } else if (desc->protocol == "nvlink" || desc->protocol == "nvlink_intra" ||
+               desc->protocol == "hip" || desc->protocol == "maca" ||
+               desc->protocol == "ubshmem" ||
+               desc->protocol == "sunrise_link") {
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            buffer.shm_name = bufferJSON["shm_name"].asString();
+            if (buffer.shm_name.empty()) {
+                // In a multi-protocol build every transport registers each
+                // buffer into this node's single shared segment. Buffers owned
+                // by another transport (e.g. RDMA) carry no HIP IPC handle and
+                // are not reachable via this transport. Skip them instead of
+                // rejecting the whole segment, which would tear down sessions.
+                continue;
+            }
+            if (buffer.name.empty() || !buffer.addr || !buffer.length) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol
+                             << "buffer name " << buffer.name << "buffer addr "
+                             << buffer.addr << "buffer length " << buffer.length
+                             << "buffer shm_name " << buffer.shm_name;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+    } else if (desc->protocol == "nvmeof") {
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            NVMeoFBufferDesc buffer;
+            buffer.file_path = bufferJSON["file_path"].asString();
+            buffer.length = bufferJSON["length"].asUInt64();
+            const Json::Value &local_path_map = bufferJSON["local_path_map"];
+            for (const auto &key : local_path_map.getMemberNames()) {
+                buffer.local_path_map[key] = local_path_map[key].asString();
+            }
+            desc->nvmeof_buffers.push_back(buffer);
+        }
+    } else if (desc->protocol == "ascend") {
+        for (const auto &deviceJSON : segmentJSON["devices"]) {
+            DeviceDesc device;
+            device.name = deviceJSON["name"].asString();
+            device.lid = deviceJSON["lid"].asUInt();
+            if (device.name.empty()) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->devices.push_back(device);
+        }
+
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.addr = bufferJSON["addr"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            if (buffer.name.empty() || !buffer.addr || !buffer.length) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+
+        Json::Value rankInfoJSON = segmentJSON["rank_info"];
+        desc->rank_info.rankId = rankInfoJSON["rankId"].asUInt64();
+        desc->rank_info.hostIp = rankInfoJSON["hostIp"].asString();
+        desc->rank_info.hostPort = rankInfoJSON["hostPort"].asUInt64();
+        desc->rank_info.deviceLogicId =
+            rankInfoJSON["deviceLogicId"].asUInt64();
+        desc->rank_info.devicePhyId = rankInfoJSON["devicePhyId"].asUInt64();
+        desc->rank_info.deviceType = rankInfoJSON["deviceType"].asUInt64();
+        desc->rank_info.deviceIp = rankInfoJSON["deviceIp"].asString();
+        desc->rank_info.devicePort = rankInfoJSON["devicePort"].asUInt64();
+        desc->rank_info.pid = rankInfoJSON["pid"].asUInt64();
+        if (rankInfoJSON.isMember("endpoints")) {
+            for (const auto &endpointJSON : rankInfoJSON["endpoints"]) {
+                if (endpointJSON.isString()) {
+                    desc->rank_info.endpoints.push_back(
+                        endpointJSON.asString());
+                }
+            }
+        }
+    } else if (desc->protocol == "cxl") {
+        desc->cxl_name = segmentJSON["cxl_name"].asString();
+        desc->cxl_base_addr = segmentJSON["cxl_base_addr"].asUInt64();
+        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+            BufferDesc buffer;
+            buffer.name = bufferJSON["name"].asString();
+            buffer.offset = bufferJSON["offset"].asUInt64();
+            buffer.length = bufferJSON["length"].asUInt64();
+            if (buffer.name.empty() || !buffer.length) {
+                LOG(WARNING) << "Corrupted segment descriptor, name "
+                             << segment_name << " protocol " << desc->protocol;
+                return nullptr;
+            }
+            desc->buffers.push_back(buffer);
+        }
+    } else {
+        LOG(ERROR) << "Unsupported segment descriptor, name " << segment_name
+                   << " protocol " << desc->protocol;
+        return nullptr;
+    }
+    return desc;
+}
+
+int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
+                                          Json::Value &local_json) {
+    // TODO: save to local cache
+    // auto peer_desc = decodeSegmentDesc(peer_json,
+    // peer_json["name"].asString());
+    std::shared_ptr<SegmentDesc> local_desc;
+    {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
+        if (it == segment_id_to_desc_map_.end() || !it->second) {
+            LOG(ERROR) << "Local segment descriptor not found";
+            return ERR_METADATA;
+        }
+        local_desc = it->second;
+    }
+    int ret = encodeSegmentDesc(*local_desc.get(), local_json);
+    return ret;
+}
+
+std::shared_ptr<TransferMetadata::SegmentDesc> TransferMetadata::getSegmentDesc(
+    const std::string &segment_name) {
+    Json::Value peer_json;
+
+    if (p2p_handshake_mode_) {
+        auto [ip, port] = parseHostNameWithPort(segment_name);
+        Json::Value local_json;
+        std::shared_ptr<SegmentDesc> desc;
+        {
+            RWSpinlock::ReadGuard guard(segment_lock_);
+            auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
+            if (it == segment_id_to_desc_map_.end() || !it->second) {
+                LOG(ERROR) << "Local segment descriptor not found";
+                return nullptr;
+            }
+            desc = it->second;
+        }
+        int ret = encodeSegmentDesc(*desc.get(), local_json);
+        if (ret) {
+            return nullptr;
+        }
+        ret = handshake_plugin_->exchangeMetadata(ip, port, local_json,
+                                                  peer_json);
+        if (ret) {
+            return nullptr;
+        }
+    } else {
+        if (!storage_plugin_->get(getFullMetadataKey(segment_name),
+                                  peer_json)) {
+            LOG(WARNING) << "Failed to retrieve segment descriptor, name "
+                         << segment_name;
+            return nullptr;
+        }
+    }
+
+    auto result = decodeSegmentDesc(peer_json, segment_name);
+
+    // In P2P mode with dual-NIC setups (MC_RDMA_BIND_ADDRESS), the peer's
+    // segment descriptor may contain an rdma_server_name that differs from
+    // the TCP-routable segment_name. Cache the mapping so subsequent
+    // sendHandshake() calls can resolve the peer's TCP address from the
+    // RDMA server name extracted from NIC paths.
+    if (p2p_handshake_mode_ && result && !result->rdma_server_name.empty() &&
+        result->rdma_server_name != segment_name) {
+        auto [tcp_ip, tcp_port] = parseHostNameWithPort(segment_name);
+        RWSpinlock::WriteGuard guard(rpc_meta_lock_);
+        if (!rpc_meta_map_.count(result->rdma_server_name)) {
+            RpcMetaDesc meta;
+            meta.ip_or_host_name = tcp_ip;
+            meta.rpc_port = tcp_port;
+            meta.sockfd = -1;
+            rpc_meta_map_[result->rdma_server_name] = meta;
+            LOG(INFO) << "P2P: cached RDMA->TCP mapping: "
+                      << result->rdma_server_name << " -> " << tcp_ip << ":"
+                      << tcp_port;
+        }
+    }
+
+    return result;
+}
+
+bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
+    // timestamp is intentionally excluded: metadata encoding may refresh it
+    // even when the operational descriptor is unchanged.
+    return name == other.name && protocol == other.protocol &&
+           devices == other.devices && topology == other.topology &&
+           buffers == other.buffers && nvmeof_buffers == other.nvmeof_buffers &&
+           cxl_name == other.cxl_name && cxl_base_addr == other.cxl_base_addr &&
+           rank_info == other.rank_info &&
+           tcp_data_port == other.tcp_data_port &&
+           rdma_server_name == other.rdma_server_name;
+}
+
+int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
+    const auto sync_start = std::chrono::steady_clock::now();
+
+    // Collect segment names to sync first, then release lock before network I/O
+    std::vector<std::string> names_to_sync;
+    {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        for (const auto &entry : segment_id_to_desc_map_) {
+            if (entry.first == LOCAL_SEGMENT_ID) continue;
+            if (!segment_name.empty() && entry.second->name != segment_name)
+                continue;
+            names_to_sync.push_back(entry.second->name);
+        }
+    }
+
+    size_t fetched_count = 0;
+    size_t failed_count = 0;
+    size_t updated_count = 0;
+    size_t unchanged_count = 0;
+    size_t skipped_count = 0;
+
+    // Fetch updates without holding lock (may involve network I/O)
+    std::vector<std::pair<std::string, std::shared_ptr<SegmentDesc>>> updates;
+    for (const auto &name : names_to_sync) {
+        auto segment_desc = getSegmentDesc(name);
+        if (segment_desc) {
+            updates.emplace_back(name, segment_desc);
+            ++fetched_count;
+        } else {
+            ++failed_count;
+            LOG(WARNING) << "segment " << name << " is now invalid";
+        }
+    }
+
+    {
+        // Apply updates with write lock
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        for (const auto &[name, desc] : updates) {
+            auto it = segment_name_to_id_map_.find(name);
+            if (it == segment_name_to_id_map_.end()) {
+                ++skipped_count;
+                continue;
+            }
+
+            const auto segment_id = it->second;
+            auto current_it = segment_id_to_desc_map_.find(segment_id);
+            const auto old_desc = current_it == segment_id_to_desc_map_.end()
+                                      ? nullptr
+                                      : current_it->second;
+            bool changed = true;
+            if (old_desc) {
+                changed = *old_desc != *desc;
+            }
+
+            if (!changed) {
+                ++unchanged_count;
+                continue;
+            }
+
+            segment_id_to_desc_map_[segment_id] = desc;
+            ++updated_count;
+            LOG(WARNING) << "Segment cache descriptor changed, name=" << name
+                         << ", segment_id=" << segment_id;
+            if (old_desc) {
+                LOG(INFO) << "Old segment descriptor:";
+                old_desc->dump();
+            } else {
+                LOG(INFO) << "Old segment descriptor: <missing>";
+            }
+            LOG(INFO) << "New segment descriptor:";
+            desc->dump();
+        }
+    }
+    const auto sync_duration_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - sync_start)
+            .count();
+    LOG(INFO) << "Segment cache sync finished, requested_segment="
+              << (segment_name.empty() ? "<all>" : segment_name)
+              << ", scanned=" << names_to_sync.size()
+              << ", fetched=" << fetched_count << ", updated=" << updated_count
+              << ", unchanged=" << unchanged_count
+              << ", failed=" << failed_count << ", skipped=" << skipped_count
+              << ", sync_duration_ms=" << sync_duration_ms;
+    return 0;
+}
+
+std::shared_ptr<TransferMetadata::SegmentDesc>
+TransferMetadata::getSegmentDescByName(const std::string &segment_name,
+                                       bool force_update) {
+    if (globalConfig().metacache && !force_update) {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto iter = segment_name_to_id_map_.find(segment_name);
+        if (iter != segment_name_to_id_map_.end())
+            return segment_id_to_desc_map_[iter->second];
+    }
+
+    // Check if it's LOCAL_SEGMENT_ID
+    {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto iter = segment_name_to_id_map_.find(segment_name);
+        if (iter != segment_name_to_id_map_.end() &&
+            iter->second == LOCAL_SEGMENT_ID) {
+            return segment_id_to_desc_map_[iter->second];
+        }
+    }
+
+    // Fetch segment descriptor without holding lock (may involve network I/O)
+    auto segment_desc = this->getSegmentDesc(segment_name);
+    if (!segment_desc) return nullptr;
+
+    // Update cache with write lock
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    auto iter = segment_name_to_id_map_.find(segment_name);
+    SegmentID segment_id;
+    if (iter != segment_name_to_id_map_.end()) {
+        segment_id = iter->second;
+    } else {
+        segment_id = next_segment_id_.fetch_add(1);
+    }
+    segment_id_to_desc_map_[segment_id] = segment_desc;
+    segment_name_to_id_map_[segment_name] = segment_id;
+    return segment_desc;
+}
+
+std::shared_ptr<TransferMetadata::SegmentDesc>
+TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
+    if (segment_id != LOCAL_SEGMENT_ID &&
+        (!globalConfig().metacache || force_update)) {
+        // Get segment name without holding lock during network I/O
+        std::string segment_name;
+        {
+            RWSpinlock::ReadGuard guard(segment_lock_);
+            if (!segment_id_to_desc_map_.count(segment_id)) return nullptr;
+            segment_name = segment_id_to_desc_map_[segment_id]->name;
+        }
+
+        // Fetch segment descriptor without holding lock (may involve network
+        // I/O)
+        auto segment_desc = getSegmentDesc(segment_name);
+        if (!segment_desc) return nullptr;
+
+        // Update cache with write lock
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        segment_id_to_desc_map_[segment_id] = segment_desc;
+        return segment_id_to_desc_map_[segment_id];
+    } else {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        if (!segment_id_to_desc_map_.count(segment_id)) return nullptr;
+        return segment_id_to_desc_map_[segment_id];
+    }
+}
+
+TransferMetadata::SegmentID TransferMetadata::getSegmentID(
+    const std::string &segment_name) {
+    {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        if (segment_name_to_id_map_.count(segment_name))
+            return segment_name_to_id_map_[segment_name];
+    }
+
+    // Fetch segment descriptor without holding lock (may involve network I/O)
+    auto segment_desc = this->getSegmentDesc(segment_name);
+    if (!segment_desc) return -1;
+
+    // Update cache with write lock, double-check to avoid duplicate
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    if (segment_name_to_id_map_.count(segment_name))
+        return segment_name_to_id_map_[segment_name];
+    SegmentID id = next_segment_id_.fetch_add(1);
+    segment_id_to_desc_map_[id] = segment_desc;
+    segment_name_to_id_map_[segment_name] = id;
+    return id;
+}
+
+int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
+    std::shared_ptr<SegmentDesc> desc;
+    {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto it = segment_id_to_desc_map_.find(segment_id);
+        if (it == segment_id_to_desc_map_.end() || !it->second) {
+            LOG(ERROR) << "Segment descriptor " << segment_id << " not found";
+            return ERR_METADATA;
+        }
+        desc = it->second;
+    }
+    return this->updateSegmentDesc(desc->name, *desc);
+}
+
+int TransferMetadata::addLocalSegment(SegmentID segment_id,
+                                      const std::string &segment_name,
+                                      std::shared_ptr<SegmentDesc> &&desc) {
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    segment_id_to_desc_map_[segment_id] = desc;
+    segment_name_to_id_map_[segment_name] = segment_id;
+    return 0;
+}
+
+int TransferMetadata::removeLocalSegment(const std::string &segment_name) {
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    if (segment_name_to_id_map_.count(segment_name)) {
+        int segment_id = segment_name_to_id_map_[segment_name];
+        segment_name_to_id_map_.erase(segment_name);
+        segment_id_to_desc_map_.erase(segment_id);
+    }
+    return 0;
+}
+
+int TransferMetadata::addLocalMemoryBuffer(const BufferDesc &buffer_desc,
+                                           bool update_metadata) {
+    {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto new_segment_desc = std::make_shared<SegmentDesc>();
+        auto &segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
+        *new_segment_desc = *segment_desc;
+        segment_desc = new_segment_desc;
+        segment_desc->buffers.push_back(buffer_desc);
+    }
+    if (update_metadata) return updateLocalSegmentDesc();
+    return 0;
+}
+
+int TransferMetadata::removeLocalMemoryBuffer(void *addr,
+                                              bool update_metadata) {
+    bool addr_exist = false;
+    {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto new_segment_desc = std::make_shared<SegmentDesc>();
+        auto &segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
+        *new_segment_desc = *segment_desc;
+        segment_desc = new_segment_desc;
+        for (auto iter = segment_desc->buffers.begin();
+             iter != segment_desc->buffers.end(); ++iter) {
+            if (iter->addr == (uint64_t)addr
+#ifdef USE_CXL
+                ||
+                (iter->offset + segment_desc->cxl_base_addr) == (uint64_t)addr
+#endif
+            ) {
+                segment_desc->buffers.erase(iter);
+                addr_exist = true;
+                break;
+            }
+        }
+    }
+    if (addr_exist) {
+        if (update_metadata) return updateLocalSegmentDesc();
+        return 0;
+    }
+    return ERR_ADDRESS_NOT_REGISTERED;
+}
+
+int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
+                                      RpcMetaDesc &desc) {
+    local_rpc_meta_ = desc;
+
+    if (p2p_handshake_mode_) {
+        handshake_plugin_->registerOnMetadataCallBack(
+            [this](const Json::Value &peer, Json::Value &local) -> int {
+                return receivePeerMetadata(peer, local);
+            });
+        handshake_plugin_->registerOnNotifyCallBack(
+            [this](const Json::Value &peer, Json::Value &local) -> int {
+                return receivePeerNotify(peer, local);
+            });
+        handshake_plugin_->registerOnProbeCallBack(
+            [this](const Json::Value &peer, Json::Value &local) -> int {
+                return receivePeerProbe(peer, local);
+            });
+
+        int rc = handshake_plugin_->startDaemon(desc.rpc_port, desc.sockfd);
+        if (rc != 0) {
+            return rc;
+        }
+
+        return 0;
+    }
+
+    Json::Value rpcMetaJSON;
+    rpcMetaJSON["ip_or_host_name"] = desc.ip_or_host_name;
+    rpcMetaJSON["rpc_port"] = static_cast<Json::UInt>(desc.rpc_port);
+    if (!storage_plugin_->set(rpc_meta_prefix_ + server_name, rpcMetaJSON)) {
+        LOG(ERROR) << "Failed to set location of " << server_name;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::removeRpcMetaEntry(const std::string &server_name) {
+    if (p2p_handshake_mode_) {
+        return 0;
+    }
+    if (!storage_plugin_->remove(rpc_meta_prefix_ + server_name)) {
+        LOG(ERROR) << "Failed to remove location of " << server_name;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::rePublishRpcMetaEntry(const std::string &server_name) {
+    if (p2p_handshake_mode_) {
+        return 0;
+    }
+    const std::string full_key = rpc_meta_prefix_ + server_name;
+
+    Json::Value existing;
+    if (storage_plugin_->get(full_key, existing)) {
+        if (existing["ip_or_host_name"].asString() ==
+                local_rpc_meta_.ip_or_host_name &&
+            existing["rpc_port"].asUInt() == local_rpc_meta_.rpc_port) {
+            return 0;
+        }
+    }
+
+    LOG(INFO) << "Re-publishing RPC meta entry for " << server_name;
+    Json::Value rpcMetaJSON;
+    rpcMetaJSON["ip_or_host_name"] = local_rpc_meta_.ip_or_host_name;
+    rpcMetaJSON["rpc_port"] = static_cast<Json::UInt>(local_rpc_meta_.rpc_port);
+    if (!storage_plugin_->set(full_key, rpcMetaJSON)) {
+        LOG(ERROR) << "Failed to re-publish RPC meta entry for " << server_name;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::getRpcMetaEntry(const std::string &server_name,
+                                      RpcMetaDesc &desc) {
+    {
+        RWSpinlock::ReadGuard guard(rpc_meta_lock_);
+        if (rpc_meta_map_.count(server_name)) {
+            desc = rpc_meta_map_[server_name];
+            return 0;
+        }
+    }
+    RWSpinlock::WriteGuard guard(rpc_meta_lock_);
+    if (p2p_handshake_mode_) {
+        auto [ip, port] = parseHostNameWithPort(server_name);
+        desc.ip_or_host_name = ip;
+        desc.rpc_port = port;
+    } else {
+        Json::Value rpcMetaJSON;
+        if (!storage_plugin_->get(rpc_meta_prefix_ + server_name,
+                                  rpcMetaJSON)) {
+            LOG(ERROR) << "Failed to find location of " << server_name;
+            return ERR_METADATA;
+        }
+        desc.ip_or_host_name = rpcMetaJSON["ip_or_host_name"].asString();
+        desc.rpc_port = (uint16_t)rpcMetaJSON["rpc_port"].asUInt();
+    }
+    rpc_meta_map_[server_name] = desc;
+    return 0;
+}
+
+int TransferMetadata::startHandshakeDaemon(
+    OnReceiveHandShake on_receive_handshake, uint16_t listen_port, int sockfd) {
+    handshake_plugin_->registerOnConnectionCallBack(
+        [on_receive_handshake](const Json::Value &peer,
+                               Json::Value &local) -> int {
+            HandShakeDesc local_desc, peer_desc;
+            TransferHandshakeUtil::decode(peer, peer_desc);
+            if (on_receive_handshake) {
+                int ret = on_receive_handshake(peer_desc, local_desc);
+                if (ret) {
+                    if (local_desc.reply_msg.empty()) {
+                        local_desc.reply_msg =
+                            "Handshake callback failed: " + std::to_string(ret);
+                    }
+                    // The callback failure is a handshake-level rejection, not
+                    // an RPC handler failure. Return a structured reply so the
+                    // peer can report the rejection reason instead of seeing an
+                    // empty/undecodable handshake response.
+                    local = TransferHandshakeUtil::encode(local_desc);
+                    return 0;
+                }
+            }
+            local = TransferHandshakeUtil::encode(local_desc);
+            return 0;
+        });
+    handshake_plugin_->registerOnNotifyCallBack(
+        [this](const Json::Value &peer, Json::Value &local) -> int {
+            return receivePeerNotify(peer, local);
+        });
+    handshake_plugin_->registerOnProbeCallBack(
+        [this](const Json::Value &peer, Json::Value &local) -> int {
+            return receivePeerProbe(peer, local);
+        });
+
+    int rc = handshake_plugin_->startDaemon(listen_port, sockfd);
+    if (rc != 0) {
+        return rc;
+    }
+    return 0;
+}
+
+int TransferMetadata::sendHandshake(const std::string &peer_server_name,
+                                    const HandShakeDesc &local_desc,
+                                    HandShakeDesc &peer_desc) {
+    RpcMetaDesc peer_location;
+    if (getRpcMetaEntry(peer_server_name, peer_location)) {
+        return ERR_METADATA;
+    }
+    auto local = TransferHandshakeUtil::encode(local_desc);
+    Json::Value peer;
+    int ret = handshake_plugin_->send(peer_location.ip_or_host_name,
+                                      peer_location.rpc_port, local, peer);
+    if (ret) return ret;
+    TransferHandshakeUtil::decode(peer, peer_desc);
+    if (!peer_desc.reply_msg.empty()) {
+        LOG(ERROR) << "Handshake rejected by " << peer_server_name << ": "
+                   << peer_desc.reply_msg;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::sendNotify(const std::string &peer_server_name,
+                                 const NotifyDesc &local_desc,
+                                 NotifyDesc &peer_desc) {
+    RpcMetaDesc peer_location;
+    if (getRpcMetaEntry(peer_server_name, peer_location)) {
+        return ERR_METADATA;
+    }
+    auto local = TransferNotifyUtil::encode(local_desc);
+    Json::Value peer;
+    int ret = handshake_plugin_->sendNotify(
+        peer_location.ip_or_host_name, peer_location.rpc_port, local, peer);
+    if (ret) return ret;
+    TransferNotifyUtil::decode(peer, peer_desc);
+    if (peer_desc.notify_msg.empty()) {
+        LOG(ERROR) << "Notify rejected by " << peer_server_name << ": "
+                   << peer_desc.notify_msg;
+        return ERR_METADATA;
+    }
+    return 0;
+}
+
+int TransferMetadata::sendProbe(const std::string &peer_server_name) {
+    RpcMetaDesc peer_location;
+    if (getRpcMetaEntry(peer_server_name, peer_location)) {
+        return ERR_METADATA;
+    }
+    Json::Value local(Json::objectValue), peer;
+    int ret = handshake_plugin_->sendProbe(peer_location.ip_or_host_name,
+                                           peer_location.rpc_port, local, peer);
+    if (ret) return ret;
+    return 0;
+}
+
+}  // namespace mooncake

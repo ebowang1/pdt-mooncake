@@ -1,0 +1,241 @@
+// Copyright 2024 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef MULTI_TRANSFER_ENGINE_H_
+#define MULTI_TRANSFER_ENGINE_H_
+
+#include <memory>
+
+#include "memory_location.h"
+#include "multi_transport.h"
+#include "transfer_metadata.h"
+#include "transport/transport.h"
+
+namespace mooncake {
+class ShutdownToken;
+class TransferEngineImpl;
+namespace tent {
+class TransferEngine;
+};
+#if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
+    !defined(USE_CXI)
+namespace device {
+class P2pTransport;
+class RdmaTransport;
+}  // namespace device
+#endif
+using TransferRequest = Transport::TransferRequest;
+using TransferStatus = Transport::TransferStatus;
+using TransferStatusEnum = Transport::TransferStatusEnum;
+using SegmentHandle = Transport::SegmentHandle;
+using SegmentID = Transport::SegmentID;
+using BatchID = Transport::BatchID;
+const static BatchID INVALID_BATCH_ID = UINT64_MAX;
+using BufferEntry = Transport::BufferEntry;
+using NicLoadStats = Transport::NicLoadStats;
+
+enum class PeerLiveness : uint8_t {
+    Alive = 0,
+    Unreachable = 1,
+};
+
+class TransferEngine {
+   public:
+#ifdef ENABLE_MULTI_PROTOCOL
+    struct RegisteredBuffer {
+        void* addr;
+        size_t length;
+        std::string location;
+        bool remote_accessible;
+        bool update_metadata;
+
+        RegisteredBuffer(void* addr, size_t length = 0,
+                         std::string location = kWildcardLocation,
+                         bool remote_accessible = true,
+                         bool update_metadata = true)
+            : addr(addr),
+              length(length),
+              location(location),
+              remote_accessible(remote_accessible),
+              update_metadata(update_metadata) {}
+    };
+#endif
+
+    TransferEngine(bool auto_discover = false);
+
+    TransferEngine(bool auto_discover, const std::vector<std::string>& filter);
+
+    TransferEngine(TransferEngine&& other) noexcept;
+
+    TransferEngine& operator=(TransferEngine&& other) noexcept;
+
+    ~TransferEngine();
+
+    int init(const std::string& metadata_conn_string,
+             const std::string& local_server_name,
+             const std::string& ip_or_host_name = "",
+             uint64_t rpc_port = 12345);
+
+    int freeEngine();
+
+    Transport* installTransport(const std::string& proto, void** args);
+
+    int uninstallTransport(const std::string& proto);
+
+    std::string getLocalIpAndPort();
+
+    int getRpcPort();
+
+    bool isUsingTent() const { return use_tent_; }
+
+    SegmentHandle openSegment(const std::string& segment_name);
+
+    Status CheckSegmentStatus(SegmentID sid);
+
+    int closeSegment(SegmentHandle handle);
+
+    int removeLocalSegment(const std::string& segment_name);
+
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location = kWildcardLocation,
+                            bool remote_accessible = true,
+                            bool update_metadata = true);
+
+    int unregisterLocalMemory(void* addr, bool update_metadata = true);
+
+    Status submitTransfer(BatchID batch_id,
+                          const std::vector<TransferRequest>& entries);
+
+    Status submitTransferWithNotify(BatchID batch_id,
+                                    const std::vector<TransferRequest>& entries,
+                                    TransferMetadata::NotifyDesc notify_msg);
+
+#ifdef ENABLE_MULTI_PROTOCOL
+    // Multi-protocol API
+    // Supports registering memory for multiple protocols (CXL, TCP / RDMA)
+    int mp_registerLocalMemory(
+        std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
+            buffer_map);
+
+    int mp_unregisterLocalMemory(
+        std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
+            buffer_map);
+
+    Status mp_submitTransfer(BatchID batch_id,
+                             const std::vector<TransferRequest>& entries,
+                             std::string& proto);
+
+    Status mp_submitTransferWithNotify(
+        BatchID batch_id, const std::vector<TransferRequest>& entries,
+        TransferMetadata::NotifyDesc notify_msg, std::string& proto);
+#endif
+
+    int registerLocalMemoryBatch(const std::vector<BufferEntry>& buffer_list,
+                                 const std::string& location);
+
+    int unregisterLocalMemoryBatch(const std::vector<void*>& addr_list);
+
+    BatchID allocateBatchID(size_t batch_size);
+
+    Status freeBatchID(BatchID batch_id);
+
+    int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
+
+    int sendNotifyByID(SegmentID target_id,
+                       TransferMetadata::NotifyDesc notify_msg);
+
+    int sendNotifyByName(std::string remote_agent,
+                         TransferMetadata::NotifyDesc notify_msg);
+
+    PeerLiveness probePeerAliveByID(SegmentID target_id);
+
+    Status getTransferStatus(BatchID batch_id, size_t task_id,
+                             TransferStatus& status);
+
+    Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
+
+    Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
+
+    // ============================================================
+    // Host-network QoS 控制面接口（v4，无状态 EP pause）
+    //
+    // 对发往 (local_dev, remote_segment, remote_dev) 这条拓扑路径的
+    // RDMA 传输发起节流 / 恢复请求。本版实现把 "pause" 翻译成"对匹配
+    // 的 RdmaEndPoint 置 pause_=1"，数据面 RdmaEndPoint::submitPostSend
+    // 在 pause_=1 时把 memory_type==MEMORY_DRAM 的 slice reorder 到
+    // 队尾，优先发非 DRAM slice。
+    //
+    //   - ratio ∈ (0.0, 1.0]：本版把 0<ratio<1.0 一律视作 pause；
+    //     ratio==1.0 等价于 resume。保留 ratio 为未来升级预留。
+    //   - 无中间持久状态；EP 的 pause 字段即事实唯一真相。
+    //   - 多规则命中同一 EP：Last-Writer-Wins。
+    //   - EP 重建一律从 0 开始（不继承）。
+    //
+    // 返回码：0 成功；-EINVAL / -ENOENT / -ENODEV 等负 errno。
+    // ============================================================
+    int pauseTransfer(const std::string& local_dev, SegmentID remote_segment,
+                      const std::string& remote_dev, double ratio);
+    int resumeTransfer(const std::string& local_dev, SegmentID remote_segment,
+                       const std::string& remote_dev);
+    int resumeAllForSegment(SegmentID remote_segment);
+
+    Transport* getTransport(const std::string& proto);
+
+#if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
+    !defined(USE_CXI)
+    // Device transport accessors (P2P + IBGDA).  Lazily created on first
+    // call and owned by the TransferEngine.  These allow EP (and future
+    // CPU-proxy paths) to obtain device transports from an engine instance
+    // instead of calling the global factory functions directly.
+    device::P2pTransport* getOrCreateP2pTransport(int num_ranks);
+    device::RdmaTransport* getOrCreateRdmaTransport(
+        const std::vector<std::string>& device_filter = {});
+#endif
+
+    /**
+     * @brief Check if TCP is the only installed transport.
+     *
+     * When only TCP transport is available (no RDMA, NVLink, etc.),
+     * local memcpy is preferred over TCP loopback for same-host transfers.
+     */
+    bool isTcpOnly() const;
+
+    int syncSegmentCache(const std::string& segment_name = "");
+
+    std::shared_ptr<TransferMetadata> getMetadata();
+
+    bool checkOverlap(void* addr, uint64_t length);
+
+    void setAutoDiscover(bool auto_discover);
+
+    void* getBaseAddr();
+
+    void setWhitelistFilters(std::vector<std::string>&& filters);
+
+    int numContexts() const;
+
+    std::shared_ptr<Topology> getLocalTopology();
+
+    void enableGracefulShutdown();
+    std::string showLinks(bool json = false) const;
+
+   private:
+    std::shared_ptr<TransferEngineImpl> impl_;
+    std::shared_ptr<mooncake::tent::TransferEngine> impl_tent_;
+    std::shared_ptr<ShutdownToken> shutdown_token_;
+    bool use_tent_{false};
+};
+}  // namespace mooncake
+
+#endif

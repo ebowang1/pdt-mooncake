@@ -1225,10 +1225,12 @@ int RdmaTransport::applyPause(const std::string &local_dev,
         return -ENODEV;
     }
     if (peer_used_fallback) {
-        LOG(WARNING) << "applyPause: remote_dev '" << remote_dev
-                     << "' has no explicit peer topology entry; "
-                     << "falling back to " << peer_nic_paths.size()
-                     << " peer NIC path(s).";
+        // The GPU watcher replays pause every 10 ms. Keep the diagnostic, but
+        // do not turn a persistent fallback into a stderr/I/O storm.
+        LOG_FIRST_N(WARNING, 1) << "applyPause: remote_dev '" << remote_dev
+                                << "' has no explicit peer topology entry; "
+                                << "falling back to " << peer_nic_paths.size()
+                                << " peer NIC path(s).";
     }
 
     // [APPLY-PAUSE-TIMING] 第 1 段结束：所有 topology 查询/快照已完成
@@ -1264,25 +1266,23 @@ int RdmaTransport::applyPause(const std::string &local_dev,
                             : (paused == Slice::MEMORY_UNKNOWN) ? "none(resume)"
                             : "?";
     // pause 零命中告警：EP 尚未建立 → 本次调用无副作用。调用方应在 EP
-    // 可能建立后重放 pause（见 v4 文档 §3.2 best-effort 定性）。
-    // resume 零命中保持 INFO（通常是重复 resume / segment 已失效）。
+    // 可能建立后重放 pause（见 v4 文档 §3.2 best-effort 定性）。每个进程保留
+    // 首次 WARNING，后续重放不重复刷日志；resume 零命中保持 INFO。
     if (paused != Slice::MEMORY_UNKNOWN && touched == 0) {
-        LOG(WARNING) << "pauseTransfer: no existing endpoint matched for"
-                     << " local_dev=" << local_dev
-                     << " segment=" << remote_segment
-                     << " remote_dev=" << remote_dev
-                     << " paused_type=" << paused << "(" << media_str << ")"
-                     << " direction_mask="
-                     << static_cast<unsigned>(direction_mask)
-                     << " ratio=" << ratio
-                     << "; pause is best-effort and requires replay after"
-                        " endpoints are established";
+        LOG_FIRST_N(WARNING, 1)
+            << "pauseTransfer: no existing endpoint matched for"
+            << " local_dev=" << local_dev << " segment=" << remote_segment
+            << " remote_dev=" << remote_dev << " paused_type=" << paused << "("
+            << media_str << ")"
+            << " direction_mask=" << static_cast<unsigned>(direction_mask)
+            << " ratio=" << ratio
+            << "; pause is best-effort and requires replay after"
+               " endpoints are established";
     } else if (globalConfig().log_pause_audit) {
         // 成功下发的 INFO 日志只在 MC_LOG_PAUSE_AUDIT=1 时打印。
         // 和 log_pause_timing 独立 —— 性能测试通常只开 TIMING 不开 AUDIT，
         // 避免这条 LOG(INFO) 的 ~65 μs stderr I/O 污染 api_pause_us。
-        // 零命中的 WARNING 分支保持无条件打印，因为它表征配置/生命周期
-        // 问题（EP 未建立），任何场景都应该让调用方看到。
+        // 零命中的首次 WARNING 仍会打印，便于发现配置/生命周期问题。
         LOG(INFO) << (paused == Slice::MEMORY_UNKNOWN ? "resumeTransfer"
                                                         : "pauseTransfer")
                   << ": local_dev=" << local_dev

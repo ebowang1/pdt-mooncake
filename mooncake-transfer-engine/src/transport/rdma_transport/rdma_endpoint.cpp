@@ -936,8 +936,24 @@ size_t RdmaEndPoint::prepareSlicesForPause(
                                   });
         return static_cast<size_t>(mid - slice_list.begin());
     }
-    // Writes may have read-after-write / overwrite dependencies. Do not reorder
-    // them: submit only the ordered prefix before the first paused slice.
+    if (direction_mask == Transport::PAUSE_WRITE) {
+        // READ is independent of a paused WRITE and must not suffer head-of-line
+        // blocking. Preserve the order of all WRITE operations: after the first
+        // paused WRITE, no later WRITE may bypass it, even on another medium.
+        size_t usable = 0;
+        bool write_paused = false;
+        for (size_t i = 0; i < slice_list.size(); ++i) {
+            auto *slice = slice_list[i];
+            if (slice->opcode == Transport::TransferRequest::WRITE) {
+                if (is_paused(slice)) write_paused = true;
+                if (write_paused) continue;
+            }
+            std::swap(slice_list[usable++], slice_list[i]);
+        }
+        return usable;
+    }
+    // ALL keeps strict ordering because both directions are paused. Submit only
+    // the ordered prefix before the first paused slice.
     auto first_paused = std::find_if(slice_list.begin(), slice_list.end(),
                                      is_paused);
     return static_cast<size_t>(first_paused - slice_list.begin());
@@ -958,7 +974,8 @@ int RdmaEndPoint::submitPostSend(
     if (slice_list.empty()) return 0;
 
     // Paused slices remain pending for the next round. READ-only retains the
-    // partition fast path; WRITE/ALL submit only an ordered prefix.
+    // partition fast path; WRITE lets READ bypass without reordering WRITEs;
+    // ALL submits only an ordered prefix.
     size_t usable_count;
     const uint32_t pause_state = pause_.load(std::memory_order_relaxed);
     const int paused_type = pauseType(pause_state);

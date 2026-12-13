@@ -190,8 +190,9 @@ TEST(RdmaPauseSliceTest, ReadPauseKeepsPartitionFastPath) {
     for (size_t i = 0; i < usable; ++i) EXPECT_NE(&read_dram, slices[i]);
 }
 
-TEST(RdmaPauseSliceTest, WritePauseSubmitsOnlyOrderedPrefix) {
-    Transport::Slice read_hbm, write_hbm, write_dram, read_dram;
+TEST(RdmaPauseSliceTest, WritePauseAllowsReadsButKeepsWritesOrdered) {
+    Transport::Slice read_hbm, write_hbm, write_dram, read_dram,
+        write_hbm_after;
     read_hbm.opcode = Transport::TransferRequest::READ;
     read_hbm.memory_type = Transport::Slice::MEMORY_HBM;
     write_hbm.opcode = Transport::TransferRequest::WRITE;
@@ -200,15 +201,20 @@ TEST(RdmaPauseSliceTest, WritePauseSubmitsOnlyOrderedPrefix) {
     write_dram.memory_type = Transport::Slice::MEMORY_DRAM;
     read_dram.opcode = Transport::TransferRequest::READ;
     read_dram.memory_type = Transport::Slice::MEMORY_DRAM;
-    std::vector<Transport::Slice *> slices = {&read_hbm, &write_hbm,
-                                               &write_dram, &read_dram};
-    const auto original = slices;
+    write_hbm_after.opcode = Transport::TransferRequest::WRITE;
+    write_hbm_after.memory_type = Transport::Slice::MEMORY_HBM;
+    std::vector<Transport::Slice *> slices = {
+        &read_hbm, &write_hbm, &write_dram, &read_dram, &write_hbm_after};
 
     size_t usable = RdmaEndPointTestPeer::prepareSlicesForPause(
         slices, Transport::Slice::MEMORY_DRAM, Transport::PAUSE_WRITE);
 
-    EXPECT_EQ(2U, usable);
-    EXPECT_EQ(original, slices);
+    ASSERT_EQ(3U, usable);
+    EXPECT_EQ(&read_hbm, slices[0]);
+    EXPECT_EQ(&write_hbm, slices[1]);
+    EXPECT_EQ(&read_dram, slices[2]);
+    EXPECT_EQ(&write_dram, slices[3]);
+    EXPECT_EQ(&write_hbm_after, slices[4]);
 }
 
 TEST(RdmaPauseSliceTest, AllPauseDoesNotReorderSlices) {

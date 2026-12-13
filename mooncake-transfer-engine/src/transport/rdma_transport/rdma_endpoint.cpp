@@ -1043,6 +1043,15 @@ int RdmaEndPoint::submitPostSend(
             wr.wr.rdma.remote_addr = slice->rdma.dest_addr;
             wr.wr.rdma.rkey = slice->rdma.dest_rkey;
             slice->ts = getCurrentTimeInNano();
+            if (globalConfig().log_rdma_read_timing &&
+                slice->opcode == Transport::TransferRequest::READ) {
+                LOG(INFO) << "[RDMA-READ] event=post peer="
+                          << slice->peer_nic_path << " post_ns=" << slice->ts
+                          << " cqe_ns=0 bytes=" << slice->length
+                          << " memory_type=" << slice->memory_type
+                          << " endpoint_present="
+                          << (slice->rdma.endpoint != nullptr);
+            }
             slice->status = Transport::Slice::POSTED;
             slice->rdma.qp_depth = &wr_depth_list_[qp_index];
         }

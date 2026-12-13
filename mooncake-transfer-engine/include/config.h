@@ -94,6 +94,11 @@ struct GlobalConfig {
     // atomic uint64 store on every success CQE under pause is opt-in.
     // Enable via env var MC_LOG_PAUSE_TIMING=1.
     bool log_pause_timing = false;
+    // Diagnostic: emit one line for every RDMA READ post and successful CQE,
+    // including peer, post/CQE timestamps, bytes and memory type. This is
+    // independent from pause diagnostics and disabled by default.
+    // Enable via env var MC_LOG_RDMA_READ_TIMING=1.
+    bool log_rdma_read_timing = false;
     // (Host-network QoS, v4 控制面) 独立开关：是否打印 pauseTransfer /
     // resumeTransfer 的 INFO 审计日志（"local_dev=... touched_endpoints=N"）。
     // 这条日志每次 pause/resume 调用都会打一行 LOG(INFO)，实测格式化 +

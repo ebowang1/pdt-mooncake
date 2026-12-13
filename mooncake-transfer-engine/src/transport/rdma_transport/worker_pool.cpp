@@ -646,6 +646,19 @@ void WorkerPool::performPollCq(int thread_id) {
                     processed_slice_count_++;
                 }
             } else {
+                if (globalConfig().log_rdma_read_timing &&
+                    slice->opcode == Transport::TransferRequest::READ) {
+                    const uint64_t cqe_ns =
+                        static_cast<uint64_t>(getCurrentTimeInNano());
+                    LOG(INFO) << "[RDMA-READ] event=cqe peer="
+                              << slice->peer_nic_path
+                              << " post_ns=" << slice->ts
+                              << " cqe_ns=" << cqe_ns
+                              << " bytes=" << slice->length
+                              << " memory_type=" << slice->memory_type
+                              << " endpoint_present="
+                              << (slice->rdma.endpoint != nullptr);
+                }
                 slice->markSuccess();
                 processed_slice_count++;
                 // +++ T_down diagnostic: publish completion only for the paused

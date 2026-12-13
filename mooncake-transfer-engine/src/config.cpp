@@ -527,6 +527,14 @@ void loadGlobalConfig(GlobalConfig& config) {
                            config.log_pause_timing);
     }
 
+    const char* log_rdma_read_timing_env =
+        std::getenv("MC_LOG_RDMA_READ_TIMING");
+    if (log_rdma_read_timing_env) {
+        parseBoolConfigEnv(log_rdma_read_timing_env,
+                           "MC_LOG_RDMA_READ_TIMING",
+                           config.log_rdma_read_timing);
+    }
+
     // Audit: pauseTransfer/resumeTransfer INFO log on every call.
     // Independent switch so that performance tests (log_pause_timing=1)
     // are not polluted by the audit log's ~65 μs I/O cost.

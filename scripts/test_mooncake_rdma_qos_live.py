@@ -150,8 +150,9 @@ class LiveContext:
 
         self.replicate_config = ReplicateConfig()
         self.replicate_config.replica_num = 1
-        self.replicate_config.preferred_segments = [args.remote_agent]
-        self.replicate_config.preferred_segment = args.remote_agent
+        preferred_segment = args.preferred_segment or args.remote_agent
+        self.replicate_config.preferred_segments = [preferred_segment]
+        self.replicate_config.preferred_segment = preferred_segment
         self.replicate_config.with_hard_pin = True
         self.payload = Payload(args.size_mb * MIB) if with_payload else None
         self.registered_ptrs = []
@@ -845,6 +846,8 @@ def child_command(args, mode):
         "--inflight-attempts",
         str(args.inflight_attempts),
     ]
+    if args.preferred_segment:
+        command.extend(["--preferred-segment", args.preferred_segment])
     if args.allow_same_host:
         command.append("--allow-same-host")
     return command
@@ -934,6 +937,7 @@ def run_auto(args):
             "local_hostname": args.local_hostname,
             "master_server_addr": args.master_server_addr,
             "remote_agent": args.remote_agent,
+            "preferred_segment": args.preferred_segment or args.remote_agent,
             "device_name": args.device_name,
             "local_dev": args.local_dev,
             "remote_dev": args.remote_dev,
@@ -969,6 +973,9 @@ def build_parser():
                         default=os.getenv("MOONCAKE_MASTER", "127.0.0.1:50051"))
     parser.add_argument("--remote-agent", required=True,
                         help="remote Store TransferEngine session host:port")
+    parser.add_argument("--preferred-segment",
+                        help="master segment name used for object allocation; "
+                             "defaults to remote_agent")
     parser.add_argument("--metadata-server",
                         default=os.getenv("MOONCAKE_TE_META_DATA_SERVER",
                                           "P2PHANDSHAKE"))

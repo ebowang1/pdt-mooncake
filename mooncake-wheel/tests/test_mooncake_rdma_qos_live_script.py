@@ -222,11 +222,19 @@ def test_cross_host_and_watchdog_timeout_prechecks():
 
 
 def test_child_command_round_trip_preserves_live_configuration():
-    args = make_args("--device-name", "mlx5_1", "--size-mb", "32")
+    args = make_args(
+        "--device-name",
+        "mlx5_1",
+        "--size-mb",
+        "32",
+        "--preferred-segment",
+        "store-segment:12345",
+    )
     command = MODULE.child_command(args, "worker")
     child_args = MODULE.build_parser().parse_args(command[3:])
     assert child_args.mode == "worker"
     assert child_args.remote_agent == args.remote_agent
+    assert child_args.preferred_segment == "store-segment:12345"
     assert child_args.device_name == "mlx5_1"
     assert child_args.size_mb == 32
     assert child_args.key_prefix == args.key_prefix

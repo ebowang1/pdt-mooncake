@@ -169,6 +169,57 @@ TEST_F(RdmaEndPointStateTest, PauseDirectionDefaultsToReadAndResumeResets) {
     EXPECT_EQ(Transport::PAUSE_READ, endpoint_->getPauseDirectionMask());
 }
 
+TEST_F(RdmaEndPointStateTest, PauseReplayPreservesOriginalCqeTimestamp) {
+    const bool previous = globalConfig().log_pause_timing;
+    globalConfig().log_pause_timing = true;
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_READ);
+    const uint64_t marker =
+        static_cast<uint64_t>(getCurrentTimeInNano());
+    endpoint_->setLastCqeAfterPauseNs(marker);
+
+    testing::internal::CaptureStderr();
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_READ);
+    endpoint_->setPause(0, 0.0, Transport::PAUSE_READ);
+    const std::string output = testing::internal::GetCapturedStderr();
+    globalConfig().log_pause_timing = previous;
+
+    EXPECT_NE(output.find("drained_ns=" + std::to_string(marker)),
+              std::string::npos)
+        << output;
+}
+
+TEST_F(RdmaEndPointStateTest, PauseCqeTrackingMatchesMediumAndDirection) {
+    Transport::Slice read_slice, write_slice;
+    read_slice.opcode = Transport::TransferRequest::READ;
+    read_slice.memory_type = Transport::Slice::MEMORY_DRAM;
+    write_slice.opcode = Transport::TransferRequest::WRITE;
+    write_slice.memory_type = Transport::Slice::MEMORY_DRAM;
+
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_READ);
+    EXPECT_TRUE(endpoint_->shouldTrackPauseCqe(read_slice));
+    EXPECT_FALSE(endpoint_->shouldTrackPauseCqe(write_slice));
+    read_slice.memory_type = Transport::Slice::MEMORY_HBM;
+    EXPECT_FALSE(endpoint_->shouldTrackPauseCqe(read_slice));
+    read_slice.memory_type = Transport::Slice::MEMORY_DRAM;
+
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_WRITE);
+    EXPECT_FALSE(endpoint_->shouldTrackPauseCqe(read_slice));
+    EXPECT_TRUE(endpoint_->shouldTrackPauseCqe(write_slice));
+
+    endpoint_->setPause(Transport::Slice::MEMORY_DRAM, 1.0,
+                        Transport::PAUSE_ALL);
+    EXPECT_TRUE(endpoint_->shouldTrackPauseCqe(read_slice));
+    EXPECT_TRUE(endpoint_->shouldTrackPauseCqe(write_slice));
+
+    endpoint_->setPause(0, 0.0, Transport::PAUSE_ALL);
+    EXPECT_FALSE(endpoint_->shouldTrackPauseCqe(read_slice));
+    EXPECT_FALSE(endpoint_->shouldTrackPauseCqe(write_slice));
+}
+
 TEST(RdmaPauseSliceTest, ReadPauseKeepsPartitionFastPath) {
     Transport::Slice read_dram, read_hbm, write_dram, write_hbm;
     read_dram.opcode = Transport::TransferRequest::READ;

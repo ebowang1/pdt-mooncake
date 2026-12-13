@@ -167,6 +167,17 @@ class RdmaEndPoint {
         return pauseDirectionMask(pause_.load(std::memory_order_relaxed));
     }
 
+    bool shouldTrackPauseCqe(const Transport::Slice& slice) const {
+        const uint32_t state = pause_.load(std::memory_order_relaxed);
+        const int paused_type = pauseType(state);
+        if (paused_type == 0 || slice.memory_type != paused_type) return false;
+        const uint8_t direction_mask = pauseDirectionMask(state);
+        return (slice.opcode == Transport::TransferRequest::READ &&
+                (direction_mask & Transport::PAUSE_READ) != 0) ||
+               (slice.opcode == Transport::TransferRequest::WRITE &&
+                (direction_mask & Transport::PAUSE_WRITE) != 0);
+    }
+
     // 兼容新旧 API：mem_type == 0 或 ratio <= 0 → resume；其他 → 存 mem_type。
     // ratio 参数仅做"是否启用"判断，具体数值不进内部状态。
     //
@@ -201,16 +212,16 @@ class RdmaEndPoint {
             last_cqe_after_pause_ns_.store(0, std::memory_order_relaxed);
             return;
         }
-        // Publish both fields together so submitPostSend never combines values
-        // from different pause calls.
-        pause_set_ns_.store(
-            static_cast<uint64_t>(getCurrentTimeInNano()),
-            std::memory_order_relaxed);
+        const uint32_t new_state =
+            static_cast<uint32_t>(mem_type) |
+            (static_cast<uint32_t>(direction_mask) << kPauseDirectionShift);
+        // The watcher replays the same pause every 10 ms. Preserve the original
+        // edge and the matching CQE history instead of timing only the last replay.
+        if (pause_.load(std::memory_order_relaxed) == new_state) return;
+        pause_set_ns_.store(static_cast<uint64_t>(getCurrentTimeInNano()),
+                            std::memory_order_relaxed);
         last_cqe_after_pause_ns_.store(0, std::memory_order_relaxed);
-        pause_.store(static_cast<uint32_t>(mem_type) |
-                         (static_cast<uint32_t>(direction_mask)
-                          << kPauseDirectionShift),
-                     std::memory_order_relaxed);
+        pause_.store(new_state, std::memory_order_relaxed);
     }
 
     void setPause(int mem_type, double ratio) {

@@ -648,17 +648,13 @@ void WorkerPool::performPollCq(int thread_id) {
             } else {
                 slice->markSuccess();
                 processed_slice_count++;
-                // +++ T_down diagnostic: if this slice belongs to the
-                // paused medium on its endpoint, publish the completion
-                // timestamp. The resume path reads this in setPause().
-                // Only costs an atomic int load when the gate is off.
-                if (globalConfig().log_pause_timing && slice->rdma.endpoint) {
-                    const int cur_pause = slice->rdma.endpoint->getPause();
-                    if (cur_pause != 0 &&
-                        slice->memory_type == cur_pause) {
-                        slice->rdma.endpoint->setLastCqeAfterPauseNs(
-                            static_cast<uint64_t>(getCurrentTimeInNano()));
-                    }
+                // +++ T_down diagnostic: publish completion only for the paused
+                // medium and opcode direction. The resume path reads this in
+                // setPause(). Only costs an atomic load when the gate is off.
+                if (globalConfig().log_pause_timing && slice->rdma.endpoint &&
+                    slice->rdma.endpoint->shouldTrackPauseCqe(*slice)) {
+                    slice->rdma.endpoint->setLastCqeAfterPauseNs(
+                        static_cast<uint64_t>(getCurrentTimeInNano()));
                 }
             }
         }

@@ -63,6 +63,7 @@ def test_keys(prefix):
         f"{prefix}/default-read-write",
         *[f"{prefix}/write-batch-{i}" for i in range(WRITE_BATCH_SIZE)],
         f"{prefix}/all-write",
+        f"{prefix}/watcher-all-write",
     ]
 
 
@@ -383,16 +384,13 @@ def test_watcher_late_endpoint(context, pool, prefix, signal):
                 state["completed"] += 1
         return state["completed"]
 
-    rc = context.engine.register_pause_signal(
+    rc = context.engine.register_pause_rules(
         ctypes.addressof(signal),
-        args.local_dev,
-        [args.remote_agent],
-        args.remote_dev,
-        "read",
+        [(args.local_dev, args.remote_agent, args.remote_dev, "read")],
         args.poll_interval_us,
         args.watchdog_ms,
     )
-    require(rc == 0, f"register_pause_signal failed: rc={rc}")
+    require(rc == 0, f"register_pause_rules failed: rc={rc}")
     require(context.engine.pause_watcher_active(), "watcher is not active")
 
     future = pool.submit(read_loop)
@@ -442,6 +440,41 @@ def test_watcher_late_endpoint(context, pool, prefix, signal):
         "stalled_completed_reads": stalled_at,
         "final_completed_reads": final_count,
     }
+
+
+def test_watcher_all(context, pool, prefix, signal):
+    args = context.args
+    key = f"{prefix}/watcher-all-write"
+    print("QOS_PHASE_BEGIN watcher_all", flush=True)
+    signal.value = 0
+    rc = context.engine.register_pause_rules(
+        ctypes.addressof(signal),
+        [(args.local_dev, args.remote_agent, args.remote_dev, "all")],
+        args.poll_interval_us,
+        args.watchdog_ms,
+    )
+    require(rc == 0, f"watcher ALL registration failed: rc={rc}")
+    context.payload.clear_destination()
+    signal.value = 1
+    time.sleep(max(0.1, args.poll_interval_us * 10 / 1_000_000))
+    read = pool.submit(context.get, f"{prefix}/seed")
+    write = pool.submit(context.put, key)
+    try:
+        assert_pending(read, args, "watcher ALL GET")
+        assert_pending(write, args, "watcher ALL PUT")
+        signal.value = 0
+        wait_future(read, args, "watcher ALL GET resume")
+        wait_future(write, args, "watcher ALL PUT resume")
+    finally:
+        signal.value = 0
+        for future in (read, write):
+            future.result(timeout=args.operation_timeout)
+    context.payload.verify_destination("watcher ALL GET resume")
+    context.payload.clear_destination()
+    context.get(key)
+    context.payload.verify_destination("watcher ALL PUT resume")
+    print("QOS_PHASE_END watcher_all", flush=True)
+    return {"paused": "read+write", "write_key": key}
 
 
 def test_watcher_watchdog(context, pool, prefix, signal):
@@ -608,6 +641,9 @@ def run_worker(args):
             # unregister_pause_signal() is safe even if registration fails.
             watcher_registered = True
             results["watcher_late_endpoint"] = test_watcher_late_endpoint(
+                context, pool, args.key_prefix, watcher_signal
+            )
+            results["watcher_all"] = test_watcher_all(
                 context, pool, args.key_prefix, watcher_signal
             )
             results["watcher_watchdog"] = test_watcher_watchdog(

@@ -26,6 +26,7 @@
 #include <mutex>
 #include <stack>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "common/base/status.h"
@@ -190,6 +191,14 @@ class TransferEnginePy {
                             const std::string &direction = "read",
                             int poll_interval_us = 100,
                             int watchdog_timeout_ms = 5000);
+    // Each rule is (local_dev, remote_agent, remote_dev, direction). Rules
+    // share one signal and watcher, but keep independent media and directions.
+    using PauseRule =
+        std::tuple<std::string, std::string, std::string, std::string>;
+    int registerPauseRules(uintptr_t signal_address,
+                           const std::vector<PauseRule> &rules,
+                           int poll_interval_us = 100,
+                           int watchdog_timeout_ms = 5000);
     int unregisterPauseSignal();
     bool pauseWatcherActive() const {
         return pause_watcher_active_.load(std::memory_order_relaxed);

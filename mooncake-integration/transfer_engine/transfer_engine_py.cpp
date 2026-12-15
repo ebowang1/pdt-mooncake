@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <numeric>
 #include <fstream>
+#include <utility>
 
 #include <pybind11/stl.h>
 #include "transport/rpc_communicator/rpc_interface.h"
@@ -1095,36 +1096,68 @@ int TransferEnginePy::applyPauseTarget(const PauseTarget& target, bool pause) {
                                    target.remote_dev);
 }
 
+namespace {
+
+int parsePauseDirection(const std::string& direction, uint8_t* direction_mask) {
+    if (direction == "read") {
+        *direction_mask = Transport::PAUSE_READ;
+    } else if (direction == "write") {
+        *direction_mask = Transport::PAUSE_WRITE;
+    } else if (direction == "all") {
+        *direction_mask = Transport::PAUSE_ALL;
+    } else {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+}  // namespace
+
 int TransferEnginePy::registerPauseSignal(
     uintptr_t signal_address, const std::string& local_dev,
     const std::vector<std::string>& remote_agents,
     const std::string& remote_dev, const std::string& direction,
     int poll_interval_us, int watchdog_timeout_ms) {
-    if (!engine_ || signal_address == 0 || local_dev.empty() ||
-        remote_dev.empty() || remote_agents.empty() || poll_interval_us < 10 ||
-        watchdog_timeout_ms < 100) {
-        return -EINVAL;
+    std::vector<PauseRule> rules;
+    rules.reserve(remote_agents.size());
+    for (const auto& remote_agent : remote_agents) {
+        rules.emplace_back(local_dev, remote_agent, remote_dev, direction);
     }
-    uint8_t direction_mask;
-    if (direction == "read") {
-        direction_mask = Transport::PAUSE_READ;
-    } else if (direction == "write") {
-        direction_mask = Transport::PAUSE_WRITE;
-    } else if (direction == "all") {
-        direction_mask = Transport::PAUSE_ALL;
-    } else {
+    return registerPauseRules(signal_address, rules, poll_interval_us,
+                              watchdog_timeout_ms);
+}
+
+int TransferEnginePy::registerPauseRules(
+    uintptr_t signal_address, const std::vector<PauseRule>& rules,
+    int poll_interval_us, int watchdog_timeout_ms) {
+    if (!engine_ || signal_address == 0 || rules.empty() ||
+        poll_interval_us < 10 || watchdog_timeout_ms < 100) {
         return -EINVAL;
     }
 
+    std::vector<PauseTarget> targets;
+    targets.reserve(rules.size());
+    for (const auto& rule : rules) {
+        const auto& local_dev = std::get<0>(rule);
+        const auto& remote_agent = std::get<1>(rule);
+        const auto& remote_dev = std::get<2>(rule);
+        const auto& direction = std::get<3>(rule);
+        if (local_dev.empty() || remote_agent.empty() || remote_dev.empty()) {
+            return -EINVAL;
+        }
+        uint8_t direction_mask;
+        if (parsePauseDirection(direction, &direction_mask) != 0) {
+            return -EINVAL;
+        }
+        targets.push_back(
+            {local_dev, remote_agent, remote_dev, direction_mask});
+    }
+
+    // Validate the complete replacement before tearing down the old watcher.
     unregisterPauseSignal();
     {
         std::lock_guard<std::mutex> lock(pause_watcher_mutex_);
-        pause_targets_.clear();
-        for (const auto& remote_agent : remote_agents) {
-            if (remote_agent.empty()) return -EINVAL;
-            pause_targets_.push_back(
-                {local_dev, remote_agent, remote_dev, direction_mask});
-        }
+        pause_targets_ = std::move(targets);
         pause_watcher_stop_.store(false, std::memory_order_relaxed);
         pause_watcher_active_.store(true, std::memory_order_relaxed);
         pause_watcher_thread_ = std::thread(
@@ -1449,6 +1482,11 @@ PYBIND11_MODULE(engine, m) {
                  py::arg("signal_address"), py::arg("local_dev"),
                  py::arg("remote_agents"), py::arg("remote_dev"),
                  py::arg("direction") = "read",
+                 py::arg("poll_interval_us") = 100,
+                 py::arg("watchdog_timeout_ms") = 5000,
+                 py::call_guard<py::gil_scoped_release>())
+            .def("register_pause_rules", &TransferEnginePy::registerPauseRules,
+                 py::arg("signal_address"), py::arg("rules"),
                  py::arg("poll_interval_us") = 100,
                  py::arg("watchdog_timeout_ms") = 5000,
                  py::call_guard<py::gil_scoped_release>())

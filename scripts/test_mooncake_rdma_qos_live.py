@@ -64,6 +64,9 @@ def test_keys(prefix):
         *[f"{prefix}/write-batch-{i}" for i in range(WRITE_BATCH_SIZE)],
         f"{prefix}/all-write",
         f"{prefix}/watcher-all-write",
+        f"{prefix}/seed-b",
+        f"{prefix}/multi-a-write",
+        f"{prefix}/multi-b-write",
     ]
 
 
@@ -120,7 +123,7 @@ class LiveContext:
                 "local_dev and remote_dev must be non-empty")
 
         from mooncake.engine import TransferEngine
-        from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+        from mooncake.store import MooncakeDistributedStore
 
         self.args = args
         self.engine = TransferEngine()
@@ -149,12 +152,8 @@ class LiveContext:
         )
         require(rc == 0, f"MooncakeDistributedStore.setup failed: rc={rc}")
 
-        self.replicate_config = ReplicateConfig()
-        self.replicate_config.replica_num = 1
         preferred_segment = args.preferred_segment or args.remote_agent
-        self.replicate_config.preferred_segments = [preferred_segment]
-        self.replicate_config.preferred_segment = preferred_segment
-        self.replicate_config.with_hard_pin = True
+        self.replicate_config = self._new_replicate_config(preferred_segment)
         self.payload = Payload(args.size_mb * MIB) if with_payload else None
         self.registered_ptrs = []
         if with_payload:
@@ -168,12 +167,26 @@ class LiveContext:
                 )
                 self.registered_ptrs.append(ptr)
 
-    def put(self, key):
+    @staticmethod
+    def _new_replicate_config(preferred_segment):
+        from mooncake.store import ReplicateConfig
+
+        config = ReplicateConfig()
+        config.replica_num = 1
+        config.preferred_segments = [preferred_segment]
+        config.preferred_segment = preferred_segment
+        config.with_hard_pin = True
+        return config
+
+    def put(self, key, preferred_segment=None):
+        config = self.replicate_config
+        if preferred_segment is not None:
+            config = self._new_replicate_config(preferred_segment)
         rc = self.store.put_from(
             key,
             Payload.ptr(self.payload.source),
             self.payload.size,
-            self.replicate_config,
+            config,
         )
         require(rc == 0, f"put_from({key}) failed: rc={rc}")
         return rc
@@ -477,6 +490,68 @@ def test_watcher_all(context, pool, prefix, signal):
     return {"paused": "read+write", "write_key": key}
 
 
+def test_multi_rule(context, pool, prefix, signal):
+    args = context.args
+    require(args.remote_agent_b, "multi-rule validation requires --remote-agent-b")
+    segment_a = args.preferred_segment or args.remote_agent
+    segment_b = args.preferred_segment_b or args.remote_agent_b
+    seed_a = f"{prefix}/seed"
+    seed_b = f"{prefix}/seed-b"
+    key_a = f"{prefix}/multi-a-write"
+    key_b = f"{prefix}/multi-b-write"
+    print("QOS_PHASE_BEGIN multi_rule", flush=True)
+    signal.value = 0
+    rules = [
+        (args.local_dev, args.remote_agent, args.remote_dev, "read"),
+        (args.local_dev, args.remote_agent_b, args.remote_dev, "write"),
+    ]
+    rc = context.engine.register_pause_rules(
+        ctypes.addressof(signal),
+        rules,
+        args.poll_interval_us,
+        args.watchdog_ms,
+    )
+    require(rc == 0, f"multi-rule registration failed: rc={rc}")
+
+    signal.value = 1
+    time.sleep(max(0.1, args.poll_interval_us * 10 / 1_000_000))
+    read_a = pool.submit(context.get, seed_a)
+    write_b = pool.submit(context.put, key_b, segment_b)
+    try:
+        assert_pending(read_a, args, "multi-rule Store-A READ")
+        assert_pending(write_b, args, "multi-rule Store-B WRITE")
+
+        # Different targets and directions must not be paused by these rules.
+        context.payload.clear_destination()
+        context.get(seed_b)
+        context.payload.verify_destination("multi-rule Store-B READ bypass")
+        context.put(key_a, segment_a)
+        require(context.store.is_exist(key_a) == 1,
+                "multi-rule Store-A WRITE did not bypass READ pause")
+        require(not read_a.done(), "Store-A READ completed before resume")
+        require(not write_b.done(), "Store-B WRITE completed before resume")
+
+        signal.value = 0
+        wait_future(read_a, args, "multi-rule Store-A READ resume")
+        wait_future(write_b, args, "multi-rule Store-B WRITE resume")
+    finally:
+        signal.value = 0
+        for future in (read_a, write_b):
+            future.result(timeout=args.operation_timeout)
+
+    context.payload.verify_destination("multi-rule Store-A READ resume")
+    for key, label in ((key_a, "Store-A WRITE"), (key_b, "Store-B WRITE")):
+        context.payload.clear_destination()
+        context.get(key)
+        context.payload.verify_destination(f"multi-rule {label} resume")
+    print("QOS_PHASE_END multi_rule", flush=True)
+    return {
+        "paused": ["Store-A READ", "Store-B WRITE"],
+        "bypassed": ["Store-A WRITE", "Store-B READ"],
+        "rules": rules,
+    }
+
+
 def test_watcher_watchdog(context, pool, prefix, signal):
     args = context.args
     signal.value = 0
@@ -620,6 +695,14 @@ def run_seed(args):
         print("QOS_SEED_PUT_COMPLETED", flush=True)
         require(context.store.is_exist(key) == 1,
                 f"seed key does not exist after put: {key}")
+        if args.remote_agent_b:
+            key_b = f"{args.key_prefix}/seed-b"
+            segment_b = args.preferred_segment_b or args.remote_agent_b
+            print("QOS_SEED_B_PUT_STARTED", flush=True)
+            context.put(key_b, segment_b)
+            print("QOS_SEED_B_PUT_COMPLETED", flush=True)
+            require(context.store.is_exist(key_b) == 1,
+                    f"second Store seed key does not exist after put: {key_b}")
         print(json.dumps({"mode": "seed", "key": key,
                           "sha256": context.payload.source_digest}), flush=True)
     finally:
@@ -646,6 +729,10 @@ def run_worker(args):
             results["watcher_all"] = test_watcher_all(
                 context, pool, args.key_prefix, watcher_signal
             )
+            if args.remote_agent_b:
+                results["multi_rule"] = test_multi_rule(
+                    context, pool, args.key_prefix, watcher_signal
+                )
             results["watcher_watchdog"] = test_watcher_watchdog(
                 context, pool, args.key_prefix, watcher_signal
             )
@@ -884,6 +971,10 @@ def child_command(args, mode):
     ]
     if args.preferred_segment:
         command.extend(["--preferred-segment", args.preferred_segment])
+    if args.remote_agent_b:
+        command.extend(["--remote-agent-b", args.remote_agent_b])
+    if args.preferred_segment_b:
+        command.extend(["--preferred-segment-b", args.preferred_segment_b])
     if args.allow_same_host:
         command.append("--allow-same-host")
     return command
@@ -973,7 +1064,11 @@ def run_auto(args):
             "local_hostname": args.local_hostname,
             "master_server_addr": args.master_server_addr,
             "remote_agent": args.remote_agent,
+            "remote_agent_b": args.remote_agent_b,
             "preferred_segment": args.preferred_segment or args.remote_agent,
+            "preferred_segment_b": (
+                args.preferred_segment_b or args.remote_agent_b
+            ),
             "device_name": args.device_name,
             "local_dev": args.local_dev,
             "remote_dev": args.remote_dev,
@@ -1009,6 +1104,10 @@ def build_parser():
                         default=os.getenv("MOONCAKE_MASTER", "127.0.0.1:50051"))
     parser.add_argument("--remote-agent", required=True,
                         help="remote Store TransferEngine session host:port")
+    parser.add_argument("--remote-agent-b",
+                        help="optional second Store agent for multi-rule validation")
+    parser.add_argument("--preferred-segment-b",
+                        help="master segment name for second Store allocation")
     parser.add_argument("--preferred-segment",
                         help="master segment name used for object allocation; "
                              "defaults to remote_agent")

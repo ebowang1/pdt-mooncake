@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "transfer_engine_py.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "transport/rdma_transport/rdma_transport.h"
 
 #include <cassert>
 #include <cerrno>
@@ -1315,6 +1318,41 @@ int TransferEnginePy::sendProbe(const std::string& peer_server_name) {
 
 namespace py = pybind11;
 
+static RdmaTransport& l3ReadTransport(TransferEnginePy& self) {
+    auto engine = self.getEngine();
+    auto* rdma = engine ? dynamic_cast<RdmaTransport*>(
+                              engine->getTransport("rdma")) : nullptr;
+    if (!rdma) throw std::runtime_error("L3 READ group requires RDMA");
+    return *rdma;
+}
+
+static void configureL3ReadGroup(TransferEnginePy& self, int fd, unsigned ranks,
+                                 unsigned limit,
+                                 const std::vector<std::string>& targets) {
+    auto& rdma = l3ReadTransport(self);
+    struct stat st{};
+    if (ranks == 0 || ranks > 64 || fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(ranks * 64))
+        throw std::invalid_argument("Invalid L3 READ shared mapping");
+    std::vector<uint64_t> ids;
+    for (const auto& target : targets) {
+        auto id = self.getEngine()->openSegment(target);
+        if (id == static_cast<SegmentID>(-1))
+            throw std::runtime_error("Cannot resolve L3 READ target " + target);
+        ids.push_back(id);
+    }
+    // Separate read-only mapping retained by in-flight submitters, independent
+    // of the Python registration and of the GPU virtual address.
+    const size_t length = ranks * 64;
+    void* base = mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) throw std::runtime_error("Cannot map L3 READ slots");
+    std::shared_ptr<const uint32_t> words(
+        static_cast<const uint32_t*>(base),
+        [length](const uint32_t* p) { munmap(const_cast<uint32_t*>(p), length); });
+    rdma.l3_reads.configure(std::make_shared<L3ReadGroup>(
+        std::move(words), ranks, limit, std::move(ids)));
+}
+
 // Implementation of coro_rpc_interface binding function
 void bind_coro_rpc_interface(py::module_& m) {
     // Note: RpcInterface, ReceivedData and ReceivedTensor are already
@@ -1485,6 +1523,19 @@ PYBIND11_MODULE(engine, m) {
                  py::arg("poll_interval_us") = 100,
                  py::arg("watchdog_timeout_ms") = 5000,
                  py::call_guard<py::gil_scoped_release>())
+            .def("configure_l3_read_group", &configureL3ReadGroup,
+                 py::arg("fd"), py::arg("ranks"), py::arg("max_outstanding_wqe"),
+                 py::arg("targets"))
+            .def("l3_read_group_stats", [](TransferEnginePy& self) {
+                auto& gate = l3ReadTransport(self).l3_reads;
+                auto group = gate.group();
+                py::dict stats;
+                stats["outstanding"] = gate.outstanding();
+                stats["peak_reserved"] = gate.peak();
+                stats["max_outstanding_wqe"] = group ? group->limit : 0;
+                stats["watchdog_timeouts"] = group ? group->timeouts() : 0;
+                return stats;
+            })
             .def("register_pause_rules", &TransferEnginePy::registerPauseRules,
                  py::arg("signal_address"), py::arg("rules"),
                  py::arg("poll_interval_us") = 100,

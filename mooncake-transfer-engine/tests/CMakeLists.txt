@@ -9,6 +9,11 @@ if(USE_HIP)
   set(WORKSPACE "${CMAKE_BINARY_DIR}/${EXAMPLE_REL_PATH}")
 endif()
 
+add_executable(l3_read_gate_cpu ${WORKSPACE}/l3_read_gate_cpu.cpp)
+target_include_directories(l3_read_gate_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(l3_read_gate_cpu PRIVATE pthread)
+add_test(NAME l3_read_gate_cpu COMMAND l3_read_gate_cpu)
+
 add_executable(rdma_transport_test ${WORKSPACE}/rdma_transport_test.cpp)
 target_link_libraries(rdma_transport_test PUBLIC transfer_engine gflags::gflags
                                                  glog::glog)

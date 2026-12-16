@@ -561,6 +561,9 @@ void WorkerPool::performPollCq(int thread_id) {
         for (int i = 0; i < nr_poll; ++i) {
             Transport::Slice *slice = (Transport::Slice *)wc[i].wr_id;
             assert(slice);
+            // Covers success, retry, flushed QPs and terminal errors alike.
+            if (slice->l3_read_charged)
+                slice->rdma.endpoint->releaseL3Read(slice->l3_read_charged);
             if (qp_depth_set.count(slice->rdma.qp_depth))
                 qp_depth_set[slice->rdma.qp_depth]++;
             else
@@ -659,9 +662,7 @@ void WorkerPool::performPollCq(int thread_id) {
                               << " endpoint_present="
                               << (slice->rdma.endpoint != nullptr);
                 }
-                slice->markSuccess();
-                processed_slice_count++;
-                // +++ T_down diagnostic: publish completion only for the paused
+                // T_down diagnostic: publish completion only for the paused
                 // medium and opcode direction. The resume path reads this in
                 // setPause(). Only costs an atomic load when the gate is off.
                 if (globalConfig().log_pause_timing && slice->rdma.endpoint &&
@@ -669,6 +670,9 @@ void WorkerPool::performPollCq(int thread_id) {
                     slice->rdma.endpoint->setLastCqeAfterPauseNs(
                         static_cast<uint64_t>(getCurrentTimeInNano()));
                 }
+                // Completion may immediately recycle the slice.
+                slice->markSuccess();
+                processed_slice_count++;
             }
         }
         if (nr_poll)

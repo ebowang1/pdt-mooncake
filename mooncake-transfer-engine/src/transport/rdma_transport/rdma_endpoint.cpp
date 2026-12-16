@@ -35,6 +35,7 @@
 #include "common.h"
 #include "config.h"
 #include "transport/rdma_transport/rdma_gid_probe.h"
+#include "transport/rdma_transport/rdma_transport.h"
 
 namespace mooncake {
 constexpr uint8_t kMaxHopLimit = 16;
@@ -194,6 +195,8 @@ int RdmaEndPoint::deconstruct() {
 }
 
 int RdmaEndPoint::deconstructLocked() {
+    if (l3_inflight_.load(std::memory_order_relaxed))
+        context_.engine().l3_reads.abandon(l3_inflight_);
     // Adjust cq_outstanding_ before destroying QPs, so the counter is
     // always corrected even if ibv_destroy_qp fails and we return early.
     bool displayed = false;
@@ -991,6 +994,30 @@ int RdmaEndPoint::submitPostSend(
         }
     }
 
+    auto &gate = context_.engine().l3_reads;
+    const auto group = gate.group();
+    auto is_l3 = [&](const Transport::Slice *slice) {
+        return group && slice->opcode == Transport::TransferRequest::READ &&
+               slice->memory_type == Transport::Slice::MEMORY_DRAM &&
+               group->matches(slice->target_id);
+    };
+    if (group && (gate.outstanding() >= group->limit || group->paused())) {
+        // Only partition the prefix already admitted by the legacy policy.
+        // Preserve WRITE order, and do not block WRITE or unrelated READ.
+        size_t admitted = 0;
+        for (size_t i = 0; i < usable_count; ++i) {
+            if (!is_l3(slice_list[i])) {
+                if (admitted != i) std::swap(slice_list[admitted], slice_list[i]);
+                ++admitted;
+            }
+        }
+        usable_count = admitted;
+        if (!usable_count) {
+            std::this_thread::yield();
+            return 0;
+        }
+    }
+
     const size_t requested = usable_count;
     int cq_remaining = int(globalConfig().max_cqe) -
                        cq_outstanding_->load(std::memory_order_relaxed);
@@ -1023,6 +1050,20 @@ int RdmaEndPoint::submitPostSend(
         int wr_count = std::min(assigned_count, qp_avail);
         wr_count = std::min(wr_count, cq_remaining);
 
+        // Never prepare more charged READs than the engine can admit.
+        unsigned reads = 0;
+        if (group) {
+            unsigned used = gate.outstanding();
+            for (int i = 0; i < wr_count; ++i) {
+                if (!is_l3(slice_list[start + i])) continue;
+                if (used + reads >= group->limit) {
+                    wr_count = i;
+                    break;
+                }
+                ++reads;
+            }
+            if (!wr_count) break;
+        }
         for (int i = 0; i < wr_count; ++i) {
             auto *slice = slice_list[start + i];
             auto &sge = sge_list[i];
@@ -1042,41 +1083,77 @@ int RdmaEndPoint::submitPostSend(
             wr.next = (i + 1 == wr_count) ? nullptr : &wr_list[i + 1];
             wr.wr.rdma.remote_addr = slice->rdma.dest_addr;
             wr.wr.rdma.rkey = slice->rdma.dest_rkey;
+            slice->l3_read_charged = is_l3(slice);
             slice->ts = getCurrentTimeInNano();
-            if (globalConfig().log_rdma_read_timing &&
-                slice->opcode == Transport::TransferRequest::READ) {
-                LOG(INFO) << "[RDMA-READ] event=post peer="
-                          << slice->peer_nic_path << " post_ns=" << slice->ts
-                          << " cqe_ns=0 bytes=" << slice->length
-                          << " memory_type=" << slice->memory_type
-                          << " endpoint_present="
-                          << (slice->rdma.endpoint != nullptr);
-            }
             slice->status = Transport::Slice::POSTED;
             slice->rdma.qp_depth = &wr_depth_list_[qp_index];
         }
 
+        // A completion may recycle the slice before post returns. Snapshot
+        // optional diagnostics and emit only the accepted prefix afterwards.
+        struct ReadLog {
+            int index;
+            uint64_t ts;
+            size_t bytes;
+            int medium;
+        };
+        std::vector<ReadLog> logs;
+        if (globalConfig().log_rdma_read_timing) {
+            for (int i = 0; i < wr_count; ++i) {
+                auto *slice = slice_list[start + i];
+                if (slice->opcode == Transport::TransferRequest::READ)
+                    logs.push_back({i, static_cast<uint64_t>(slice->ts),
+                                    slice->length, slice->memory_type});
+            }
+        }
         ibv_send_wr *bad_wr = nullptr;
         wr_depth_list_[qp_index].fetch_add(wr_count, std::memory_order_acq_rel);
         cq_outstanding_->fetch_add(wr_count, std::memory_order_acq_rel);
         // Register before ringing the doorbell. A fast completion may otherwise
         // be polled before the diagnostic registry sees the slice.
         context_.trackPostedSlices(slice_list, start, wr_count);
-        int rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+        int rc = 0;
+        bool deferred = false;
+        {
+            // No logging, memory allocation or CQ polling under this mutex.
+            std::lock_guard<std::mutex> post_guard(post_mutex_);
+            if (pause_.load(std::memory_order_relaxed) != pause_state ||
+                (reads && (group->paused() ||
+                           !gate.reserve(reads, group->limit, l3_inflight_)))) {
+                deferred = true;
+            } else {
+                rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+            }
+        }
+        int accepted = wr_count;
+        if (deferred || rc)
+            accepted = bad_wr ? static_cast<int>(bad_wr - wr_list.data()) : 0;
+        if (deferred || rc) {
+            context_.untrackPostedSlices(slice_list, start + accepted,
+                                         wr_count - accepted);
+            wr_depth_list_[qp_index].fetch_sub(wr_count - accepted,
+                                               std::memory_order_acq_rel);
+            cq_outstanding_->fetch_sub(wr_count - accepted,
+                                       std::memory_order_acq_rel);
+            for (int i = accepted; i < wr_count; ++i) {
+                auto *slice = slice_list[start + i];
+                if (!deferred) releaseL3Read(slice->l3_read_charged);
+                slice->l3_read_charged = false;
+                slice->status = Transport::Slice::PENDING;
+                slice->ts = 0;
+                if (!deferred) failed_slice_list.push_back(slice);
+            }
+            if (deferred) break;  // Leave this suffix in the original queue.
+        }
+        for (const auto &entry : logs) {
+            if (entry.index >= accepted) break;
+            LOG(INFO) << "[RDMA-READ] event=post peer=" << peer_nic_path_
+                      << " post_ns=" << entry.ts << " cqe_ns=0 bytes="
+                      << entry.bytes << " memory_type=" << entry.medium
+                      << " endpoint_present=1";
+        }
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
-            const size_t first_failed =
-                bad_wr ? static_cast<size_t>(bad_wr - wr_list.data()) : 0;
-            context_.untrackPostedSlices(slice_list, start + first_failed,
-                                         wr_count - first_failed);
-            while (bad_wr) {
-                int i = bad_wr - wr_list.data();
-                failed_slice_list.push_back(slice_list[start + i]);
-                wr_depth_list_[qp_index].fetch_sub(1,
-                                                   std::memory_order_acq_rel);
-                cq_outstanding_->fetch_sub(1, std::memory_order_acq_rel);
-                bad_wr = bad_wr->next;
-            }
             total_posted += wr_count;
             cursor += wr_count;
             break;

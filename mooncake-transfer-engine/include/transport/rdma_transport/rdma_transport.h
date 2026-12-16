@@ -30,6 +30,7 @@
 #include "topology.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
+#include "transport/rdma_transport/l3_read_gate.h"
 
 namespace mooncake {
 
@@ -51,6 +52,7 @@ class RdmaTransport : public Transport {
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
 
    public:
+    L3ReadGate l3_reads;
     RdmaTransport();
 
     ~RdmaTransport();

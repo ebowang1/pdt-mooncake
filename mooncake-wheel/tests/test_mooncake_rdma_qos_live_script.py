@@ -118,7 +118,15 @@ def test_direction_matrix_runs_real_script_functions():
     assert read["ratio"] == 0.5
     assert write["batch_size"] == MODULE.WRITE_BATCH_SIZE
     assert all_directions["paused"] == "read+write"
-    assert all(key in context.store for key in MODULE.test_keys(prefix))
+    # The cleanup manifest also covers separate watcher/multi-target phases.
+    expected = {
+        f"{prefix}/seed", f"{prefix}/write-warmup",
+        f"{prefix}/default-read-write", f"{prefix}/read-write",
+        f"{prefix}/all-write",
+        *(f"{prefix}/write-batch-{i}" for i in range(MODULE.WRITE_BATCH_SIZE)),
+    }
+    assert set(context.store) == expected
+    assert expected <= set(MODULE.test_keys(prefix))
     assert (None, 1.0) in context.pause_calls
     assert ("read", 0.5) in context.pause_calls
 
@@ -252,7 +260,9 @@ def test_cleanup_keys_are_unique_and_scoped():
     keys = MODULE.test_keys("scoped-prefix")
     assert len(keys) == len(set(keys))
     assert all(key.startswith("scoped-prefix/") for key in keys)
-    assert "scoped-prefix/write-warmup" in keys
+    for suffix in ("write-warmup", "watcher-all-write", "seed-b",
+                   "multi-a-write", "multi-b-write"):
+        assert f"scoped-prefix/{suffix}" in keys
 
 
 def load_tests(loader, tests, pattern):

@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <queue>
+#include <mutex>
 
 #include "config.h"
 #include "rdma_context.h"
@@ -159,6 +160,10 @@ class RdmaEndPoint {
     // 未暂停时方向查询返回默认 PAUSE_READ，旧 setPause 重载也保持 READ-only。
     // ratio 仍只表示开关，不改变现有比例语义。
 
+    void releaseL3Read(bool &charged) {
+        context_.engine().l3_reads.release(charged, l3_inflight_);
+    }
+
     int getPause() const {
         return pauseType(pause_.load(std::memory_order_relaxed));
     }
@@ -191,6 +196,7 @@ class RdmaEndPoint {
     // 开关关闭时所有相关字段仍然每次 setPause 读写一次，但不打印日志，
     // 开销可忽略（三次 relaxed atomic 操作）。
     void setPause(int mem_type, double ratio, uint8_t direction_mask) {
+        std::lock_guard<std::mutex> post_guard(post_mutex_);
         if (mem_type == 0 || ratio <= 0.0) {
             uint32_t prev_state = pause_.exchange(0, std::memory_order_relaxed);
             if (prev_state != 0 && globalConfig().log_pause_timing) {
@@ -319,6 +325,9 @@ class RdmaEndPoint {
     bool has_connected_;
     std::atomic<uint64_t> ready_wait_start_ts_;
 
+    // Serialize setPause against only the final validation and doorbell.
+    std::mutex post_mutex_;
+    std::atomic<unsigned> l3_inflight_{0};
     std::atomic<int> *wr_depth_list_;
     int max_wr_depth_;
     size_t max_sge_per_wr_;

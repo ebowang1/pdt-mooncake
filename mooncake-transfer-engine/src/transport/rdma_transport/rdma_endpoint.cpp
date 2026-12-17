@@ -195,6 +195,8 @@ int RdmaEndPoint::deconstruct() {
 }
 
 int RdmaEndPoint::deconstructLocked() {
+    if (pd_inflight_.load(std::memory_order_relaxed))
+        context_.engine().pd_writes.budget.abandon(pd_inflight_);
     if (l3_inflight_.load(std::memory_order_relaxed))
         context_.engine().l3_reads.abandon(l3_inflight_);
     // Adjust cq_outstanding_ before destroying QPs, so the counter is
@@ -1018,6 +1020,21 @@ int RdmaEndPoint::submitPostSend(
         }
     }
 
+    // The endpoint queue is peer-specific. Do not let subsequent WRITEs
+    // overtake a paused KV WRITE. Never charge metadata or L3 traffic.
+    auto &pd = context_.engine().pd_writes;
+    const auto segment = slice_list.front()->target_id;
+    auto target = pd.find(segment);
+    auto is_pd = [&](const Transport::Slice *s) {
+        return s->opcode == Transport::TransferRequest::WRITE &&
+               s->target_id == segment &&
+               target->contains(s->rdma.dest_addr, s->length);
+    };
+    if (target && is_pd(slice_list.front()) &&
+        (pd.budget.outstanding() >= pd.limit() || pd.blocked(*target, group))) {
+        std::this_thread::yield();
+        return 0;
+    }
     const size_t requested = usable_count;
     int cq_remaining = int(globalConfig().max_cqe) -
                        cq_outstanding_->load(std::memory_order_relaxed);
@@ -1050,6 +1067,20 @@ int RdmaEndPoint::submitPostSend(
         int wr_count = std::min(assigned_count, qp_avail);
         wr_count = std::min(wr_count, cq_remaining);
 
+        // Use homogeneous batches so READ and WRITE reservations are exclusive.
+        const bool charge_pd = target && is_pd(slice_list[start]);
+        if (target) {
+            int prefix = 1;
+            while (prefix < wr_count &&
+                   is_pd(slice_list[start + prefix]) == charge_pd)
+                ++prefix;
+            wr_count = prefix;
+            if (charge_pd) {
+                auto used = pd.budget.outstanding();
+                if (used >= pd.limit()) break;
+                wr_count = std::min(wr_count, int(pd.limit() - used));
+            }
+        }
         // Never prepare more charged READs than the engine can admit.
         unsigned reads = 0;
         if (group) {
@@ -1084,6 +1115,7 @@ int RdmaEndPoint::submitPostSend(
             wr.wr.rdma.remote_addr = slice->rdma.dest_addr;
             wr.wr.rdma.rkey = slice->rdma.dest_rkey;
             slice->l3_read_charged = is_l3(slice);
+            slice->pd_write_charged = charge_pd;
             slice->ts = getCurrentTimeInNano();
             slice->status = Transport::Slice::POSTED;
             slice->rdma.qp_depth = &wr_depth_list_[qp_index];
@@ -1118,6 +1150,8 @@ int RdmaEndPoint::submitPostSend(
             // No logging, memory allocation or CQ polling under this mutex.
             std::lock_guard<std::mutex> post_guard(post_mutex_);
             if (pause_.load(std::memory_order_relaxed) != pause_state ||
+                (charge_pd && (pd.blocked(*target, group) ||
+                               !pd.budget.reserve(wr_count, pd.limit(), pd_inflight_))) ||
                 (reads && (group->paused() ||
                            !gate.reserve(reads, group->limit, l3_inflight_)))) {
                 deferred = true;
@@ -1128,6 +1162,7 @@ int RdmaEndPoint::submitPostSend(
         int accepted = wr_count;
         if (deferred || rc)
             accepted = bad_wr ? static_cast<int>(bad_wr - wr_list.data()) : 0;
+        if (charge_pd && !deferred) pd.posted.fetch_add(accepted);
         if (deferred || rc) {
             context_.untrackPostedSlices(slice_list, start + accepted,
                                          wr_count - accepted);
@@ -1138,6 +1173,8 @@ int RdmaEndPoint::submitPostSend(
             for (int i = accepted; i < wr_count; ++i) {
                 auto *slice = slice_list[start + i];
                 if (!deferred) releaseL3Read(slice->l3_read_charged);
+                if (!deferred) releasePdWrite(slice->pd_write_charged);
+                slice->pd_write_charged = false;
                 slice->l3_read_charged = false;
                 slice->status = Transport::Slice::PENDING;
                 slice->ts = 0;

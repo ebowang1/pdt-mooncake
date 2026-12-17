@@ -31,6 +31,7 @@
 #include "transfer_metadata.h"
 #include "transport/transport.h"
 #include "transport/rdma_transport/l3_read_gate.h"
+#include "transport/rdma_transport/pd_write_gate.h"
 
 namespace mooncake {
 
@@ -53,6 +54,7 @@ class RdmaTransport : public Transport {
 
    public:
     L3ReadGate l3_reads;
+    PdWriteGate pd_writes;
     RdmaTransport();
 
     ~RdmaTransport();

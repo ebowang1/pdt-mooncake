@@ -139,6 +139,7 @@ class Transport {
         bool from_cache;
         // Reinitialized before each RDMA attempt; returned on CQE or rollback.
         bool l3_read_charged = false;
+        bool pd_write_charged = false;
 
         // +++ Host-network QoS (v4): slice 源 memory 的介质类型。
         // 由 RdmaTransport::submitTransferTask 在本地 buffer 选定后，根据

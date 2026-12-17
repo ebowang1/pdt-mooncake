@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "transfer_engine_py.h"
+#include "pd_signal.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "transport/rdma_transport/rdma_transport.h"
@@ -1366,6 +1367,15 @@ void bind_coro_rpc_interface(py::module_& m) {
 }
 
 PYBIND11_MODULE(engine, m) {
+    py::class_<PdSignalLink, std::shared_ptr<PdSignalLink>>(m, "PdSignalLink")
+        .def(py::init<std::string, int, bool>())
+        .def("descriptor", &PdSignalLink::descriptor)
+        .def("connect", &PdSignalLink::connect);
+    py::class_<PdSignalPublisher>(m, "PdSignalPublisher")
+        .def(py::init<uintptr_t>())
+        .def("add", &PdSignalPublisher::add)
+        .def("stats", &PdSignalPublisher::stats)
+        .def("close", &PdSignalPublisher::close);
 #ifdef USE_EFA
     m.attr("SUPPORT_EFA") = true;
 #else
@@ -1523,6 +1533,25 @@ PYBIND11_MODULE(engine, m) {
                  py::arg("poll_interval_us") = 100,
                  py::arg("watchdog_timeout_ms") = 5000,
                  py::call_guard<py::gil_scoped_release>())
+            .def("register_pd_write_target",
+                 [](TransferEnginePy& self, const std::string& session,
+                    const std::vector<PdTarget::Range>& ranges, unsigned limit,
+                    std::shared_ptr<PdSignalLink> link) {
+                     auto& rdma = l3ReadTransport(self);
+                     if (link && !rdma.l3_reads.group())
+                         throw std::runtime_error("PD signal requires local EP group");
+                     auto id = self.getEngine()->openSegment(session);
+                     if (id == static_cast<SegmentID>(-1))
+                         throw std::runtime_error("PD session resolution failed");
+                     std::shared_ptr<const uint64_t> word;
+                     if (link) word = std::shared_ptr<const uint64_t>(link, link->inbox());
+                     rdma.pd_writes.bind(id, limit,
+                         std::make_shared<PdTarget>(ranges, std::move(word)));
+                 }, py::arg("session"), py::arg("ranges"), py::arg("limit"),
+                 py::arg("link") = nullptr, py::call_guard<py::gil_scoped_release>())
+            .def("pd_write_stats", [](TransferEnginePy& self) {
+                return l3ReadTransport(self).pd_writes.stats();
+            })
             .def("configure_l3_read_group", &configureL3ReadGroup,
                  py::arg("fd"), py::arg("ranks"), py::arg("max_outstanding_wqe"),
                  py::arg("targets"))

@@ -163,6 +163,9 @@ class RdmaEndPoint {
     void releaseL3Read(bool &charged) {
         context_.engine().l3_reads.release(charged, l3_inflight_);
     }
+    void releasePdWrite(bool &charged) {
+        context_.engine().pd_writes.budget.release(charged, pd_inflight_);
+    }
 
     int getPause() const {
         return pauseType(pause_.load(std::memory_order_relaxed));
@@ -328,6 +331,7 @@ class RdmaEndPoint {
     // Serialize setPause against only the final validation and doorbell.
     std::mutex post_mutex_;
     std::atomic<unsigned> l3_inflight_{0};
+    std::atomic<unsigned> pd_inflight_{0};
     std::atomic<int> *wr_depth_list_;
     int max_wr_depth_;
     size_t max_sge_per_wr_;

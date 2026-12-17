@@ -564,6 +564,8 @@ void WorkerPool::performPollCq(int thread_id) {
             // Covers success, retry, flushed QPs and terminal errors alike.
             if (slice->l3_read_charged)
                 slice->rdma.endpoint->releaseL3Read(slice->l3_read_charged);
+            if (slice->pd_write_charged)
+                slice->rdma.endpoint->releasePdWrite(slice->pd_write_charged);
             if (qp_depth_set.count(slice->rdma.qp_depth))
                 qp_depth_set[slice->rdma.qp_depth]++;
             else

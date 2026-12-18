@@ -26,6 +26,13 @@ class L3ReadGroup {
 
    public:
     const unsigned limit;
+    // This engine has one synchronous L3 GET producer. Its current batch
+    // may bypass READ pause only. PD and PUT still see the raw EP marker.
+    std::atomic<bool> read_urgent{false};
+    std::atomic<uint64_t> urgent_admissions{0};
+    bool readPaused() {
+        return !read_urgent.load(std::memory_order_acquire) && paused();
+    }
     L3ReadGroup(std::shared_ptr<const uint32_t> words, unsigned ranks,
                 unsigned max_outstanding_wqe, std::vector<uint64_t> targets)
         : words_(std::move(words)), slots_(ranks), targets_(std::move(targets)),

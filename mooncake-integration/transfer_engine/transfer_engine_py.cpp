@@ -1367,6 +1367,13 @@ void bind_coro_rpc_interface(py::module_& m) {
 }
 
 PYBIND11_MODULE(engine, m) {
+    py::class_<PdFlow, std::shared_ptr<PdFlow>>(m, "PdFlow")
+        .def(py::init<>())
+        .def("promote", &PdFlow::promote)
+        .def_property_readonly("urgent", &PdFlow::isUrgent);
+    py::class_<PdTarget, std::shared_ptr<PdTarget>>(m, "PdWriteTarget")
+        .def("begin", &PdTarget::begin)
+        .def("finish", &PdTarget::finish);
     py::class_<PdSignalLink, std::shared_ptr<PdSignalLink>>(m, "PdSignalLink")
         .def(py::init<std::string, int, bool>())
         .def("descriptor", &PdSignalLink::descriptor)
@@ -1545,8 +1552,9 @@ PYBIND11_MODULE(engine, m) {
                          throw std::runtime_error("PD session resolution failed");
                      std::shared_ptr<const uint64_t> word;
                      if (link) word = std::shared_ptr<const uint64_t>(link, link->inbox());
-                     rdma.pd_writes.bind(id, limit,
-                         std::make_shared<PdTarget>(ranges, std::move(word)));
+                     auto target = std::make_shared<PdTarget>(ranges, std::move(word));
+                     rdma.pd_writes.bind(id, limit, target);
+                     return target;
                  }, py::arg("session"), py::arg("ranges"), py::arg("limit"),
                  py::arg("link") = nullptr, py::call_guard<py::gil_scoped_release>())
             .def("pd_write_stats", [](TransferEnginePy& self) {
@@ -1555,6 +1563,13 @@ PYBIND11_MODULE(engine, m) {
             .def("configure_l3_read_group", &configureL3ReadGroup,
                  py::arg("fd"), py::arg("ranks"), py::arg("max_outstanding_wqe"),
                  py::arg("targets"))
+            .def("set_pd_read_urgent", [](TransferEnginePy& self, bool urgent) {
+                auto group = l3ReadTransport(self).l3_reads.group();
+                if (!group) throw std::runtime_error("No PD L3 READ group");
+                if (urgent && !group->read_urgent.exchange(true))
+                    ++group->urgent_admissions;
+                if (!urgent) group->read_urgent.store(false);
+            })
             .def("l3_read_group_stats", [](TransferEnginePy& self) {
                 auto& gate = l3ReadTransport(self).l3_reads;
                 auto group = gate.group();
@@ -1563,6 +1578,7 @@ PYBIND11_MODULE(engine, m) {
                 stats["peak_reserved"] = gate.peak();
                 stats["max_outstanding_wqe"] = group ? group->limit : 0;
                 stats["watchdog_timeouts"] = group ? group->timeouts() : 0;
+                stats["urgent_admissions"] = group ? group->urgent_admissions.load() : 0;
                 return stats;
             })
             .def("register_pause_rules", &TransferEnginePy::registerPauseRules,

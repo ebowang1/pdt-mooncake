@@ -7,6 +7,26 @@
 
 namespace mooncake {
 
+// Shared by every queued prefix slice and the final send of ONE bootstrap
+// room. Promotion is monotonic and is visible even during a synchronous call.
+struct PdFlow {
+    std::atomic<bool> urgent{false};
+    void promote() { urgent.store(true, std::memory_order_release); }
+    bool isUrgent() const { return urgent.load(std::memory_order_acquire); }
+};
+
+struct PdQuantum {
+    std::shared_ptr<PdFlow> flow;
+    uint64_t max_block_us;
+    std::atomic<uint64_t> first_block_us{0};
+    std::atomic<bool> escaped{false};
+    PdQuantum(std::shared_ptr<PdFlow> f, uint64_t timeout)
+        : flow(std::move(f)), max_block_us(timeout) {
+        if (!flow || !timeout || timeout > 1000000)
+            throw std::invalid_argument("Invalid PD scheduling quantum");
+    }
+};
+
 struct PdTarget {
     using Range = std::pair<uint64_t, uint64_t>;  // base, byte count
     std::vector<Range> ranges;
@@ -14,6 +34,42 @@ struct PdTarget {
     std::mutex mutex;
     uint64_t last = 0, since = 0;
     std::atomic<uint64_t> expired{0}, observations{0};
+    // The direct PD sender serializes synchronous writes to a destination.
+    // Only main KV writes within the registered extents consult this slot.
+    std::shared_ptr<PdQuantum> active;
+    std::atomic<uint64_t> urgent_checks{0}, escapes{0}, quanta{0};
+
+    void begin(std::shared_ptr<PdFlow> flow, uint64_t max_block_us) {
+        auto next = std::make_shared<PdQuantum>(std::move(flow), max_block_us);
+        std::shared_ptr<PdQuantum> empty;
+        if (!std::atomic_compare_exchange_strong(&active, &empty, next))
+            throw std::logic_error("Concurrent PD sends on one destination");
+        ++quanta;
+    }
+    void finish(const std::shared_ptr<PdFlow>& flow) {
+        auto q = std::atomic_load(&active);
+        if (!q || q->flow != flow ||
+            !std::atomic_compare_exchange_strong(
+                &active, &q, std::shared_ptr<PdQuantum>{}))
+            throw std::logic_error("Mismatched PD send completion");
+    }
+
+    // Only called on a PAUSE. The deadline starts at the first blocked
+    // admission, not when the request first entered the software queue.
+    bool exempt(uint64_t now_us) {
+        auto q = std::atomic_load(&active);
+        if (!q) return false;
+        if (q->flow->isUrgent()) {
+            ++urgent_checks;
+            return true;
+        }
+        uint64_t first = 0;
+        if (q->first_block_us.compare_exchange_strong(first, now_us))
+            return false;
+        if (now_us < first || now_us - first < q->max_block_us) return false;
+        if (!q->escaped.exchange(true)) ++escapes;
+        return true;
+    }
 
     PdTarget(std::vector<Range> buffers, std::shared_ptr<const uint64_t> word)
         : ranges(std::move(buffers)), signal(std::move(word)) {
@@ -88,23 +144,25 @@ class PdWriteGate {
     }
     bool blocked(PdTarget &target, const std::shared_ptr<L3ReadGroup> &local) {
         if (!target.signal) return false;
-        if (local && local->paused()) {
-            ++local_blocks;
-            return true;
-        }
         using namespace std::chrono;
-        if (target.paused(duration_cast<milliseconds>(
-                               steady_clock::now().time_since_epoch()).count())) {
-            ++remote_blocks;
-            return true;
-        }
-        return false;
+        const bool local_pause = local && local->paused();
+        const auto now = steady_clock::now().time_since_epoch();
+        if (!local_pause && !target.paused(duration_cast<milliseconds>(now).count()))
+            return false;
+        if (target.exempt(duration_cast<microseconds>(now).count())) return false;
+        if (local_pause) ++local_blocks;
+        else ++remote_blocks;
+        return true;
     }
     std::map<std::string, uint64_t> stats() {
         auto t = std::atomic_load(&table_);
         uint64_t timeouts = 0, observed = 0, active = 0;
+        uint64_t urgent = 0, escapes = 0, quanta = 0;
         if (t) for (auto &item : *t) {
             auto &target = *item.second;
+            urgent += target.urgent_checks.load();
+            escapes += target.escapes.load();
+            quanta += target.quanta.load();
             timeouts += target.expired.load();
             observed += target.observations.load();
             if (target.signal && __atomic_load_n(target.signal.get(), __ATOMIC_ACQUIRE))
@@ -114,7 +172,9 @@ class PdWriteGate {
                 {"limit", limit()}, {"peak", budget.peak()},
                 {"outstanding", budget.outstanding()}, {"posted", posted.load()},
                 {"local_blocks", local_blocks.load()}, {"remote_blocks", remote_blocks.load()},
-                {"observations", observed}, {"timeouts", timeouts}};
+                {"observations", observed}, {"timeouts", timeouts},
+                {"urgent_checks", urgent}, {"quantum_escapes", escapes},
+                {"pd_quanta", quanta}};
     }
 };
 }  // namespace mooncake

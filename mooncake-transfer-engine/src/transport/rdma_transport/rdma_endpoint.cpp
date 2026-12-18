@@ -1003,7 +1003,7 @@ int RdmaEndPoint::submitPostSend(
                slice->memory_type == Transport::Slice::MEMORY_DRAM &&
                group->matches(slice->target_id);
     };
-    if (group && (gate.outstanding() >= group->limit || group->paused())) {
+    if (group && (gate.outstanding() >= group->limit || group->readPaused())) {
         // Only partition the prefix already admitted by the legacy policy.
         // Preserve WRITE order, and do not block WRITE or unrelated READ.
         size_t admitted = 0;
@@ -1152,7 +1152,7 @@ int RdmaEndPoint::submitPostSend(
             if (pause_.load(std::memory_order_relaxed) != pause_state ||
                 (charge_pd && (pd.blocked(*target, group) ||
                                !pd.budget.reserve(wr_count, pd.limit(), pd_inflight_))) ||
-                (reads && (group->paused() ||
+                (reads && (group->readPaused() ||
                            !gate.reserve(reads, group->limit, l3_inflight_)))) {
                 deferred = true;
             } else {

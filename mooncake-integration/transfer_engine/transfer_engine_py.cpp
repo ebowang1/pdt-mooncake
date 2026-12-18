@@ -1370,6 +1370,7 @@ PYBIND11_MODULE(engine, m) {
     py::class_<PdFlow, std::shared_ptr<PdFlow>>(m, "PdFlow")
         .def(py::init<>())
         .def("promote", &PdFlow::promote)
+        .def("set_urgent_waiter", &PdFlow::inherit)
         .def_property_readonly("urgent", &PdFlow::isUrgent);
     py::class_<PdTarget, std::shared_ptr<PdTarget>>(m, "PdWriteTarget")
         .def("begin", &PdTarget::begin)
@@ -1558,7 +1559,10 @@ PYBIND11_MODULE(engine, m) {
                  }, py::arg("session"), py::arg("ranges"), py::arg("limit"),
                  py::arg("link") = nullptr, py::call_guard<py::gil_scoped_release>())
             .def("pd_write_stats", [](TransferEnginePy& self) {
-                return l3ReadTransport(self).pd_writes.stats();
+                auto& rdma = l3ReadTransport(self);
+                auto stats = rdma.pd_writes.stats();
+                stats["pause_local_fallbacks"] = rdma.pause_local_fallbacks.load();
+                return stats;
             })
             .def("configure_l3_read_group", &configureL3ReadGroup,
                  py::arg("fd"), py::arg("ranks"), py::arg("max_outstanding_wqe"),

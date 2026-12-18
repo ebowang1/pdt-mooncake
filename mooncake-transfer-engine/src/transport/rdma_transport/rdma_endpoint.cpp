@@ -1162,7 +1162,10 @@ int RdmaEndPoint::submitPostSend(
         int accepted = wr_count;
         if (deferred || rc)
             accepted = bad_wr ? static_cast<int>(bad_wr - wr_list.data()) : 0;
-        if (charge_pd && !deferred) pd.posted.fetch_add(accepted);
+        if (charge_pd && !deferred && accepted > 0) {
+            target->progress();
+            pd.posted.fetch_add(accepted);
+        }
         if (deferred || rc) {
             context_.untrackPostedSlices(slice_list, start + accepted,
                                          wr_count - accepted);

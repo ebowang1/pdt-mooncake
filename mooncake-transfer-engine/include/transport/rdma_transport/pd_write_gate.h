@@ -11,6 +11,9 @@ namespace mooncake {
 // room. Promotion is monotonic and is visible even during a synchronous call.
 struct PdFlow {
     std::atomic<bool> urgent{false};
+    // The synchronous sender is preventing another room from running.
+    std::atomic<bool> inherited{false};
+    void inherit(bool value) { inherited.store(value, std::memory_order_release); }
     void promote() { urgent.store(true, std::memory_order_release); }
     bool isUrgent() const { return urgent.load(std::memory_order_acquire); }
 };
@@ -18,8 +21,9 @@ struct PdFlow {
 struct PdQuantum {
     std::shared_ptr<PdFlow> flow;
     uint64_t max_block_us;
-    std::atomic<uint64_t> first_block_us{0};
-    std::atomic<bool> escaped{false};
+    // Zero means this work has not stalled since its last accepted post.
+    std::atomic<uint64_t> stalled_since_us{0};
+    std::atomic<bool> rescue{false};
     PdQuantum(std::shared_ptr<PdFlow> f, uint64_t timeout)
         : flow(std::move(f)), max_block_us(timeout) {
         if (!flow || !timeout || timeout > 1000000)
@@ -38,6 +42,7 @@ struct PdTarget {
     // Only main KV writes within the registered extents consult this slot.
     std::shared_ptr<PdQuantum> active;
     std::atomic<uint64_t> urgent_checks{0}, escapes{0}, quanta{0};
+    std::atomic<uint64_t> inherited_checks{0};
 
     void begin(std::shared_ptr<PdFlow> flow, uint64_t max_block_us) {
         auto next = std::make_shared<PdQuantum>(std::move(flow), max_block_us);
@@ -54,8 +59,15 @@ struct PdTarget {
             throw std::logic_error("Mismatched PD send completion");
     }
 
-    // Only called on a PAUSE. The deadline starts at the first blocked
-    // admission, not when the request first entered the software queue.
+    // Re-arm on actual send progress, never on a speculative budget check.
+    // One rescue lets the worker reach the next successful doorbell only.
+    void progress() {
+        auto q = std::atomic_load(&active);
+        if (!q) return;
+        q->stalled_since_us.store(0, std::memory_order_release);
+        q->rescue.store(false, std::memory_order_release);
+    }
+
     bool exempt(uint64_t now_us) {
         auto q = std::atomic_load(&active);
         if (!q) return false;
@@ -63,11 +75,15 @@ struct PdTarget {
             ++urgent_checks;
             return true;
         }
+        if (q->flow->inherited.load(std::memory_order_acquire)) {
+            ++inherited_checks;
+            return true;
+        }
         uint64_t first = 0;
-        if (q->first_block_us.compare_exchange_strong(first, now_us))
+        if (q->stalled_since_us.compare_exchange_strong(first, now_us))
             return false;
         if (now_us < first || now_us - first < q->max_block_us) return false;
-        if (!q->escaped.exchange(true)) ++escapes;
+        if (!q->rescue.exchange(true)) ++escapes;
         return true;
     }
 
@@ -157,10 +173,11 @@ class PdWriteGate {
     std::map<std::string, uint64_t> stats() {
         auto t = std::atomic_load(&table_);
         uint64_t timeouts = 0, observed = 0, active = 0;
-        uint64_t urgent = 0, escapes = 0, quanta = 0;
+        uint64_t urgent = 0, inherited = 0, escapes = 0, quanta = 0;
         if (t) for (auto &item : *t) {
             auto &target = *item.second;
             urgent += target.urgent_checks.load();
+            inherited += target.inherited_checks.load();
             escapes += target.escapes.load();
             quanta += target.quanta.load();
             timeouts += target.expired.load();
@@ -173,7 +190,8 @@ class PdWriteGate {
                 {"outstanding", budget.outstanding()}, {"posted", posted.load()},
                 {"local_blocks", local_blocks.load()}, {"remote_blocks", remote_blocks.load()},
                 {"observations", observed}, {"timeouts", timeouts},
-                {"urgent_checks", urgent}, {"quantum_escapes", escapes},
+                {"urgent_checks", urgent}, {"inherited_checks", inherited},
+                {"stall_rescues", escapes}, {"quantum_escapes", escapes},
                 {"pd_quanta", quanta}};
     }
 };

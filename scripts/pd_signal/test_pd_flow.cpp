@@ -66,11 +66,26 @@ int main() {
     assert(!target->exempt(104));
     assert(target->exempt(105));
     assert(target->exempt(106));
+    target->progress();
+    assert(!target->exempt(107));
+    next->inherit(true);
+    assert(target->exempt(108));
+    next->inherit(false);
+    assert(!target->exempt(109));
+    for (uint64_t now = 110; now < 1000; now += 4) {
+        // The total lifetime can be arbitrarily long. There is always
+        // progress before five microseconds elapse.
+        target->progress();
+        assert(!target->exempt(now));
+        assert(!target->exempt(now+3));
+    }
     target->finish(next);
     target->begin(next, 5);
     assert(!target->exempt(110));
     target->finish(next);
     assert(gate.stats().at("quantum_escapes") == 1);
+    assert(gate.stats().at("stall_rescues") == 1);
+    assert(gate.stats().at("inherited_checks") == 1);
     assert(gate.stats().at("urgent_checks") == 2);
     assert(gate.stats().at("pd_quanta") == 3);
     assert(gate.stats().at("peak") == 16);

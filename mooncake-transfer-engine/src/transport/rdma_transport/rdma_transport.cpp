@@ -1129,7 +1129,7 @@ int RdmaTransport::applyPause(const std::string &local_dev,
         LOG(WARNING) << "applyPause: local topology not initialized";
         return -EINVAL;
     }
-    auto local_matrix = local_topology_->getMatrix();  // 按值快照
+    const auto &local_matrix = local_topology_->matrixView();
     std::vector<std::string> local_nics;
     bool local_used_fallback = false;
     auto lit = local_matrix.find(local_dev);
@@ -1160,7 +1160,8 @@ int RdmaTransport::applyPause(const std::string &local_dev,
         return -ENODEV;
     }
     if (local_used_fallback) {
-        LOG(WARNING) << "applyPause: local_dev '" << local_dev
+        pause_local_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        LOG_FIRST_N(WARNING, 1) << "applyPause: local_dev '" << local_dev
                      << "' has no explicit topology entry; "
                      << "falling back to " << local_nics.size()
                      << " NIC context(s). Real slice filtering is done by "
@@ -1180,7 +1181,7 @@ int RdmaTransport::applyPause(const std::string &local_dev,
     }
     std::vector<std::string> peer_nic_paths;
     bool peer_used_fallback = false;
-    auto peer_matrix = peer_desc->topology.getMatrix();  // 按值快照
+    const auto &peer_matrix = peer_desc->topology.matrixView();
     auto pit = peer_matrix.find(remote_dev);
     if (pit != peer_matrix.end()) {
         for (const auto &hca_name : pit->second.preferred_hca) {

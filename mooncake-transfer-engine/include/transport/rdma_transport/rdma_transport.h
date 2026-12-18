@@ -55,6 +55,7 @@ class RdmaTransport : public Transport {
    public:
     L3ReadGate l3_reads;
     PdWriteGate pd_writes;
+    std::atomic<uint64_t> pause_local_fallbacks{0};
     RdmaTransport();
 
     ~RdmaTransport();

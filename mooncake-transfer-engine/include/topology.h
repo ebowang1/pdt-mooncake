@@ -97,6 +97,9 @@ class Topology {
 
     TopologyMatrix getMatrix() const { return matrix_; }
 
+    // Borrowed for read-only lookups while the installed context is alive.
+    const TopologyMatrix &matrixView() const & { return matrix_; }
+
     const std::vector<std::string> &getHcaList() const { return hca_list_; }
 
    private:
